@@ -370,6 +370,8 @@ public:
 
 	virtual APawn* SpawnDefaultPawnFor_Implementation(AController* NewPlayer, AActor* StartSpot) override;
 
+	virtual bool ChangeTeam(AController* Player, uint8 NewTeam = 255, bool bBroadcast = true) override;
+
 	/** Glicko-aware team picker. Refines tie-breaks among smallest-size teams using
 	 *  cached effective Elo (lower-strength team wins) — but only outside live rounds.
 	 *  Mid-round (bRoundInProgress) it defers entirely to the size-based parent impl. */
@@ -515,6 +517,7 @@ protected:
 	 *  Set true the first time the rebalance runs. */
 	UPROPERTY(Transient)
 	bool bDidPreMatchRebalance = false;
+	bool bOpeningTeamsLocked = false; // From the ELO assignment through the last opening spawn.
 
 	/** True when this match was launched as a bot PUG (?PugId on the URL). Set in
 	 *  InitGame. Uneven-team health scaling is gated to NON-PUG games only. */
@@ -612,6 +615,13 @@ protected:
 
 	/** used to deny RestartPlayer() except for our forced spawn at round start */
 	bool bAllowPlayerRespawns;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	friend class FElimPlusRoundRulesTest;
+#endif
+	TMap<FString, int32> RoundStartAmmoByClass;
+	void LoadRoundStartAmmo(const FString& ModIni);
+	void ApplyRoundStartAmmo(AUTCharacter* Pawn) const;
 
 	/** Previous round scores for domination/lead detection */
 	UPROPERTY(Transient)
