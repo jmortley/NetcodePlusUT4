@@ -123,6 +123,14 @@ AElimPlusGame::AElimPlusGame(const FObjectInitializer& ObjectInitializer)
 	// Match goals (TeamGameMode uses GoalScore)
 	GoalScore = ScoreLimit;
 	//TimeLimit = 20;
+
+	// End-of-match XP is PlayerState Score x XPMultiplier (AUTGameMode::AwardXP),
+	// and the same multiplier scales the multi-kill/spree stat XP at the moment
+	// it is earned (AUTPlayerState::GiveXP). AUTTeamGameMode leaves it at 1 and
+	// a kill here is worth one point, so a match paid a third of what the same
+	// score pays in Deathmatch / Team Deathmatch. Use their value. The stock
+	// cap (XPCapPerMin, 20 XP per minute played) is unchanged and still applies.
+	XPMultiplier = 3.0f;
 	//PlayerCameraManagerClass = AArenaPlayerCameraManager::StaticClass();
 
 	// Overtime defaults...
