@@ -428,7 +428,7 @@ These `[NetcodePlus]` settings apply once to each new round pawn, after the sele
 | Mod.ini key | Default competitive weapon set | `?WeaponSet=Stock` | Previous amounts (competitive / stock) |
 |---|---:|---:|---:|
 | `ElimLinkStartAmmo` | 75 | 100 | 50 / 80 |
-| `ElimShockStartAmmo` | 24 | 25 | 20 / 20 |
+| `ElimShockStartAmmo` | 24 | 25 | 14 / 16 |
 | `ElimMinigunStartAmmo` | 90 | 100 | 70 / 80 |
 | `ElimBioStartAmmo` | 78 | 58 | 60 / 40 |
 | `ElimRocketStartAmmo` | 14 | 12 | 11 / 9 |
