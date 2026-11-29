@@ -421,6 +421,25 @@ weapon stuff, etc.) belong to **other** mutators/paks and are not covered here.
 | `ElimUnevenHealthPct` | float | `5.0` | server | **ElimPlus.** Spawn-health swing per missing player (4v5 = ±5%, 4v6 = ±10% …), capped ±50%. |
 | `ElimMidGameShuffle` | bool | `true` | server | **ElimPlus.** Re-shuffle teams by PPR on an exact 6-0 blowout (non-PUG + `?BalanceTeams` only; once per match, applied at the next round). |
 
+#### ElimPlus round-start ammo
+
+These `[NetcodePlus]` settings apply once to each new round pawn, after the selected weapon set and the Sniper/Lightning preference have supplied its inventory. An absent key uses the public default for the issued class. Explicit values work with either weapon set.
+
+| Mod.ini key | Default competitive weapon set | `?WeaponSet=Stock` | Previous amounts (competitive / stock) |
+|---|---:|---:|---:|
+| `ElimLinkStartAmmo` | 75 | 100 | 50 / 80 |
+| `ElimShockStartAmmo` | 24 | 25 | 20 / 20 |
+| `ElimMinigunStartAmmo` | 90 | 100 | 70 / 80 |
+| `ElimBioStartAmmo` | 78 | 58 | 60 / 40 |
+| `ElimRocketStartAmmo` | 14 | 12 | 11 / 9 |
+| `ElimFlakStartAmmo` | 14 | 19 | 11 / 16 |
+| `ElimSniperStartAmmo` | 12 | 12 | 10 / 10 |
+| `ElimLightningStartAmmo` | 12 when issued | 12 when issued | 10 when issued |
+
+Set a key to `-1` to retain that weapon's original grant, or set all eight to `-1` for the previous loadout. Zero grants an empty weapon. Positive 32-bit integers set the starting amount up to the issued weapon's capacity. A malformed value, integer overflow, or a value below `-1` logs a warning and uses the preset default. Restart the server instance after editing Mod.ini.
+
+On servers with automatic ELO balancing enabled, assigned players keep their teams from the match-start shuffle through the opening spawns. New arrivals are placed on the smaller side.
+
 ### 5.2 `[UTPUGS_STATS]` — CTF rating, respawn, auto‑pause, ELO upload
 
 Shared section (StatSQL reads `Key`/`ServerName`/`SendStats` here too — see §9). All server‑side.

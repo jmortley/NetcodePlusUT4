@@ -18,6 +18,7 @@
 #include "UTGameState.h"
 #include "UTHUD_InstantReplay.h"
 #include "UTCharacter.h"
+#include "UTWeapon.h"
 #include "UTPlayerState.h"
 #include "Sound/SoundBase.h"
 #include "UTPlayerController.h"
@@ -225,6 +226,7 @@ void AElimPlusGame::InitGame(const FString& MapName, const FString& Options, FSt
 	// Mod.ini [NetcodePlus] overrides. Each Get* leaves the value UNTOUCHED when the
 	// key is absent, so the BP/CDO defaults stand unless an admin sets the key.
 	const FString ModIni = FPaths::GeneratedConfigDir() + TEXT("Mod.ini");
+	LoadRoundStartAmmo(ModIni);
 	if (GConfig)
 	{
 		// Uneven-team health scaling (defaults: on, 5% per missing player).
@@ -338,7 +340,6 @@ void AElimPlusGame::HandleMatchHasStarted()
 	if (HasAuthority() && !bDidPreMatchRebalance)
 	{
 		RebalanceTeamsForMatchStart();
-		bDidPreMatchRebalance = true;
 	}
 
 	// Snapshot every loaded player's current rating as their "match-start" value.
@@ -401,7 +402,6 @@ void AElimPlusGame::HandlePlayerIntro()
 	if (HasAuthority() && !bDidPreMatchRebalance)
 	{
 		RebalanceTeamsForMatchStart();
-		bDidPreMatchRebalance = true;
 	}
 }
 
@@ -569,6 +569,8 @@ void AElimPlusGame::CallMatchStateChangeNotify()
 	if (GetMatchState() == MatchState::WaitingToStart)
 	{
 		bWarmupMode = true;
+		bOpeningTeamsLocked = false;
+		bDidPreMatchRebalance = false;
 
 	}
 	else if (GetMatchState() == MatchState::PlayerIntro
@@ -1009,6 +1011,14 @@ void AElimPlusGame::StartNextRound()
 	PlayerRoundDamage.Empty();
 	ResetPlayersForNewRound();
 
+	// Disconnects during the preview can invalidate the split. All pawns are gone
+	// here, so repair an actual headcount gap before committing the spawn queues.
+	if (bOpeningTeamsLocked && Teams.Num() == 2 && Teams[0] && Teams[1] &&
+		FMath::Abs(int32(Teams[0]->GetSize()) - int32(Teams[1]->GetSize())) > 1)
+	{
+		RebalanceTeamsForMatchStart();
+	}
+
 	// 6-0 blowout shuffle (armed by EndRoundForTeam): reset first so every
 	// controller is unpossessed before MovePlayerToTeam runs. Stock deliberately
 	// suicides a possessed pawn during a team change; doing the swap before this
@@ -1165,6 +1175,7 @@ void AElimPlusGame::OnAllPlayersSpawned()
 
 	// Set final round state
 	bRoundInProgress = true;
+	bOpeningTeamsLocked = false;
 
 	if (AUTGameState* GS = GetWorld()->GetGameState<AUTGameState>())
 	{
@@ -1666,6 +1677,81 @@ void AElimPlusGame::CleanupWorldForNewRound()
 
 
 
+void AElimPlusGame::LoadRoundStartAmmo(const FString& ModIni)
+{
+	struct FWeaponDefaults
+	{
+		const TCHAR* Key;
+		const TCHAR* CompetitiveClass;
+		int32 CompetitiveAmmo;
+		const TCHAR* StockClass;
+		int32 StockAmmo;
+	};
+	static const FWeaponDefaults Defaults[] = {
+		{ TEXT("ElimLinkStartAmmo"), TEXT("/Game/Blueprints/Netcode/NCPLinkGun.NCPLinkGun_C"), 75,
+			TEXT("/Game/RestrictedAssets/Weapons/LinkGun/BP_LinkGun.BP_LinkGun_C"), 100 },
+		{ TEXT("ElimShockStartAmmo"), TEXT("/Game/Blueprints/Netcode/UTNPShockRifle.UTNPShockRifle_C"), 24,
+			TEXT("/Game/Blueprints/Netcode/ShockRifleNC.ShockRifleNC_C"), 25 },
+		{ TEXT("ElimMinigunStartAmmo"), TEXT("/Game/Blueprints/Netcode/NCPMinigun2.NCPMinigun2_C"), 90,
+			TEXT("/Game/RestrictedAssets/Weapons/Minigun/BP_Minigun.BP_Minigun_C"), 100 },
+		{ TEXT("ElimBioStartAmmo"), TEXT("/Game/Blueprints/UT+/UT+/UTPlusNew/ElimVersion/UT+BioRifleElim.UT+BioRifleElim_C"), 78,
+			TEXT("/Game/RestrictedAssets/Weapons/BioRifle/BP_BioRifle.BP_BioRifle_C"), 58 },
+		{ TEXT("ElimRocketStartAmmo"), TEXT("/Game/Blueprints/Netcode/UTNPRocketLauncher.UTNPRocketLauncher_C"), 14,
+			TEXT("/Game/Blueprints/Netcode/UTNPRocketLauncherStock.UTNPRocketLauncherStock_C"), 12 },
+		{ TEXT("ElimFlakStartAmmo"), TEXT("/Game/Blueprints/Netcode/NPFlakCannon.NPFlakCannon_C"), 14,
+			TEXT("/Game/Blueprints/Netcode/BP_FlakCannonNC.BP_FlakCannonNC_C"), 19 },
+		{ TEXT("ElimSniperStartAmmo"), TEXT("/Game/Blueprints/Netcode/UTNPSniper.UTNPSniper_C"), 12,
+			TEXT("/Game/Blueprints/Netcode/BP_SniperNC.BP_SniperNC_C"), 12 },
+		{ TEXT("ElimLightningStartAmmo"), TEXT("/Game/Blueprints/Netcode/UTNPLightningGun.UTNPLightningGun_C"), 12,
+			nullptr, 0 }
+	};
+
+	RoundStartAmmoByClass.Empty();
+	for (const FWeaponDefaults& Weapon : Defaults)
+	{
+		int32 CompetitiveAmmo = Weapon.CompetitiveAmmo;
+		int32 StockAmmo = Weapon.StockAmmo;
+		FString Value;
+		if (GConfig && GConfig->GetString(TEXT("NetcodePlus"), Weapon.Key, Value, ModIni))
+		{
+			Value.Trim();
+			Value.TrimTrailing();
+			TCHAR* End = nullptr;
+			const int64 Parsed = FCString::Strtoi64(*Value, &End, 10);
+			if (End != *Value && *End == 0 && Parsed >= -1 && Parsed <= MAX_int32)
+			{
+				if (Parsed == -1) continue; // Keep the result of the normal grant.
+				CompetitiveAmmo = StockAmmo = int32(Parsed);
+			}
+			else
+			{
+				UE_LOG(LogGameMode, Warning, TEXT("Invalid [NetcodePlus] %s='%s'; using ElimPlus weapon defaults"), Weapon.Key, *Value);
+			}
+		}
+		RoundStartAmmoByClass.Add(Weapon.CompetitiveClass, CompetitiveAmmo);
+		if (Weapon.StockClass) RoundStartAmmoByClass.Add(Weapon.StockClass, StockAmmo);
+	}
+}
+
+void AElimPlusGame::ApplyRoundStartAmmo(AUTCharacter* Pawn) const
+{
+	// RestartPlayer has already excluded existing pawns. The window opens before
+	// the staggered queue and closes after its last spawn, including on round one.
+	if (!bAllowPlayerRespawns || !Pawn || Pawn->IsDead()) return;
+
+	// Weapon BeginPlay, saved ammo and the mutator's Sniper/LG replacement have finished.
+	for (TInventoryIterator<AUTWeapon> It(Pawn); It; ++It)
+	{
+		AUTWeapon* Weapon = *It;
+		const int32* Start = RoundStartAmmoByClass.Find(Weapon->GetClass()->GetPathName());
+		if (Start)
+		{
+			const int32 Target = FMath::Clamp(*Start, 0, Weapon->MaxAmmo);
+			if (Target != Weapon->Ammo) Weapon->AddAmmo(Target - Weapon->Ammo);
+		}
+	}
+}
+
 void AElimPlusGame::RestartPlayer(AController* NewPlayer)
 {
 	if (!NewPlayer) return;
@@ -1713,6 +1799,7 @@ void AElimPlusGame::RestartPlayer(AController* NewPlayer)
 	if (bLineupIsActive)
 	{
 		Super::RestartPlayer(NewPlayer);
+		ApplyRoundStartAmmo(Cast<AUTCharacter>(NewPlayer->GetPawn()));
 		// Lineups normally precede a round (intro) or follow the match (summary),
 		// and round pawns are destroyed + respawned through the recording branch
 		// below — but if a lineup ever overlaps the round spawn queue, this spawn
@@ -1812,7 +1899,9 @@ void AElimPlusGame::RestartPlayer(AController* NewPlayer)
 		{
 			// Pawn now carries its BP defaults (HealthMax 125 + the vest's 100 armor
 			// from default inventory). Scale HP for uneven teams (non-PUG) here.
-			ApplyUnevenTeamHealthScaling(Cast<AUTCharacter>(NewPlayer->GetPawn()));
+			AUTCharacter* SpawnedCharacter = Cast<AUTCharacter>(NewPlayer->GetPawn());
+			ApplyRoundStartAmmo(SpawnedCharacter);
+			ApplyUnevenTeamHealthScaling(SpawnedCharacter);
 
 #if WITH_EDITOR
 			// Stock AUTGameMode only sends ClientSwitchToBestWeapon for a remote
@@ -4161,6 +4250,19 @@ void AElimPlusGame::CheckForCampers()
 #pragma endregion
 
 
+bool AElimPlusGame::ChangeTeam(AController* Player, uint8 NewTeam, bool bBroadcast)
+{
+	if (bOpeningTeamsLocked && bBalanceTeams)
+	{
+		AUTPlayerState* PS = Player ? Cast<AUTPlayerState>(Player->PlayerState) : nullptr;
+		if (PS && PS->Team) return false;
+		// An unassigned arrival gets the smallest team. Passing the automatic
+		// selection also bypasses stock's pending-swap exchange on a named team.
+		NewTeam = 255;
+	}
+	return Super::ChangeTeam(Player, NewTeam, bBroadcast);
+}
+
 uint8 AElimPlusGame::PickBalancedTeam(AUTPlayerState* PS, uint8 RequestedTeam)
 {
 	// Respect the bBalanceTeams URL/admin toggle. If the admin disabled
@@ -4177,23 +4279,29 @@ uint8 AElimPlusGame::PickBalancedTeam(AUTPlayerState* PS, uint8 RequestedTeam)
 		return Super::PickBalancedTeam(PS, RequestedTeam);
 	}
 
+	// Compare the rosters as they would be before placing this player again.
+	const auto SizeWithoutPlayer = [PS](const AUTTeamInfo* Team)
+	{
+		return int32(Team->GetSize()) - int32(Team == PS->Team);
+	};
 	int32 MinSize = INT_MAX;
 	for (AUTTeamInfo* T : Teams)
 	{
-		if (T) MinSize = FMath::Min(MinSize, int32(T->GetSize()));
+		if (T) MinSize = FMath::Min(MinSize, SizeWithoutPlayer(T));
 	}
 
 	int32 BestTeamIdx = INDEX_NONE;
 	int64 BestStrength = MAX_int64;
 	for (int32 i = 0; i < Teams.Num(); ++i)
 	{
-		if (!Teams[i] || int32(Teams[i]->GetSize()) != MinSize) continue;
+		if (!Teams[i] || SizeWithoutPlayer(Teams[i]) != MinSize) continue;
 
 		int64 TeamStrength = 0;
 		TArray<AController*> Members = Teams[i]->GetTeamMembers();
 		for (AController* C : Members)
 		{
 			AUTPlayerState* MemberPS = C ? Cast<AUTPlayerState>(C->PlayerState) : nullptr;
+			if (MemberPS == PS) continue;
 			if (!MemberPS)
 			{
 				TeamStrength += 1400;
@@ -4294,6 +4402,8 @@ void AElimPlusGame::RebalanceTeamsForMatchStart()
 	// Apply: any player whose new team differs from their current team gets
 	// MovePlayerToTeam'd. Skip moves for already-correct assignments to avoid
 	// the suicide+message cascade that ChangeTeam triggers.
+	bDidPreMatchRebalance = true;
+	bOpeningTeamsLocked = true;
 	int32 MovesMade = 0;
 	auto AssignToTeam = [this, &ControllersByIndex, &MovesMade](const TArray<int32>& Indices, uint8 TargetTeam)
 	{
@@ -4303,9 +4413,13 @@ void AElimPlusGame::RebalanceTeamsForMatchStart()
 			AController* C = ControllersByIndex[SlotIdx];
 			AUTPlayerState* UTPS = C ? Cast<AUTPlayerState>(C->PlayerState) : nullptr;
 			if (!UTPS) continue;
-			if (UTPS->Team && UTPS->Team->TeamIndex == TargetTeam) continue;  // already there
-			MovePlayerToTeam(C, UTPS, TargetTeam);
-			++MovesMade;
+			if (UTPS->bPendingTeamSwitch)
+			{
+				UTPS->bPendingTeamSwitch = false;
+				UTPS->ForceNetUpdate();
+			}
+			if (UTPS->Team && UTPS->Team->TeamIndex == TargetTeam) continue;
+			if (MovePlayerToTeam(C, UTPS, TargetTeam)) ++MovesMade;
 		}
 	};
 	AssignToTeam(Result.Team0Indices, 0);
