@@ -98,6 +98,7 @@ void AShockDomHUD::DrawHUD()
 	// Optional opt-in overlays (default OFF). DrawDamageFlash must be last so it
 	// tints over every other HUD draw.
 	NCPlusHUDDrawCall::DrawServerInfo(this, Canvas);
+	NCPlusHUDDrawCall::DrawPacketRTT(this, Canvas, bScoreboardIsUp);
 	NCPlusHUDDrawCall::DrawDamageFlash(this, Canvas);
 }
 

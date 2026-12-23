@@ -292,7 +292,8 @@ void ANCPlusCTFHUD::DrawHUD()
 
 	// Spectator banner — drawn after Super so it sits on top of any stock UI
 	// in the same screen region. Suppressed while the scoreboard is open.
-	if (GS && !ScoreboardIsUp())
+	const bool bScoreboardIsUp = ScoreboardIsUp();
+	if (GS && !bScoreboardIsUp)
 	{
 		DrawSpectatorTarget();
 		// Warmup-only spawn-point markers (learning aid) — self-gates to
@@ -306,6 +307,7 @@ void ANCPlusCTFHUD::DrawHUD()
 	// Optional opt-in overlays (default OFF). DrawDamageFlash must be last so it
 	// tints over every other HUD draw.
 	NCPlusHUDDrawCall::DrawServerInfo(this, Canvas);
+	NCPlusHUDDrawCall::DrawPacketRTT(this, Canvas, bScoreboardIsUp);
 	NCPlusHUDDrawCall::DrawDamageFlash(this, Canvas);
 
 }
