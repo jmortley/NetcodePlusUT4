@@ -310,9 +310,26 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 
 	// This calls UTWeaponFix::HitScanTrace, which now handles the detailed rewinding
 	HitScanTrace(SpawnLocation, EndTrace, InstantHitInfo[CurrentFireMode].TraceHalfSize, Hit, PredictionTime);
-
-
-	
+	extern bool NCFrameValidateUpgrade(AUTWeaponFix*, AUTCharacter*, bool, float, bool, FVector*);
+	extern bool NCFrameSlideContact(AUTPlusSniper*, AUTCharacter*, AUTCharacter*&, FVector&);
+	AUTCharacter* VerifiedSlideHead = nullptr;
+	AUTCharacter* Primary = Cast<AUTCharacter>(Hit.Actor.Get());
+	FVector SlideEntry = FVector::ZeroVector;
+	const bool bSlideResolved = UTOwner && Role == ROLE_Authority && bDealDamage &&
+		!Hit.bStartPenetrating && !bLastUnclaimedRenderDemoted &&
+		(Primary || !Cast<APawn>(Hit.Actor.Get())) && CanHeadShot() &&
+		NCFrameSlideContact(this, Primary, VerifiedSlideHead, SlideEntry);
+	if (bSlideResolved)
+	{
+		// A blocked contact consumes the shot without assigning a damage actor.
+		if (VerifiedSlideHead)
+			Hit = FHitResult(VerifiedSlideHead, VerifiedSlideHead->GetCapsuleComponent(), SlideEntry, -FireDir);
+		else
+		{
+			Hit = FHitResult();
+			Hit.Location = Hit.ImpactPoint = SlideEntry;
+		}
+	}
 
 	// ----------------------------------------------------------------------
 	// PART 3: SNIPER SPECIFIC HEAD SEARCH (Standard UT Sniper logic)
@@ -333,7 +350,7 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 	// The secondary head search must not resurrect it — the same ray would be
 	// re-tested against the head sphere at the PRIMARY rewind time, undoing
 	// the demotion (Codex audit blocker, 2026-07-26).
-	if (UTOwner && Cast<AUTCharacter>(Hit.Actor.Get()) == NULL && !bLastUnclaimedRenderDemoted)
+	if (!bSlideResolved && UTOwner && Cast<AUTCharacter>(Hit.Actor.Get()) == NULL && !bLastUnclaimedRenderDemoted)
 	{
 		// Find potential head targets using Epic's ChooseBestAimTarget
 		AUTCharacter* AltTarget = Cast<AUTCharacter>(UUTGameplayStatics::ChooseBestAimTarget(
@@ -379,14 +396,18 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 			const FVector RewoundHeadLoc = AltTarget->GetHeadLocation(PredictionTime);
 			const float UnpaddedHeadRadius = AltTarget->HeadRadius *
 				AltTarget->HeadScale * UnpaddedHeadScale;
-			if (bEffectiveHeadHit && (bUnpaddedHeadHit ||
+			extern bool NCFrameAllowHead(AUTWeaponFix*, AUTCharacter*, const FVector&, float);
+			const bool bSecondaryCandidate = bEffectiveHeadHit && (bUnpaddedHeadHit ||
 				HasClearPathToHeadSphereSurface(Hit.Location, RewoundHeadLoc,
-					UnpaddedHeadRadius)))
+					UnpaddedHeadRadius));
+			// The historical slide search has already run once. The ordinary
+			// selector cannot create a second attempt at another time.
+			if (NCFrameValidateUpgrade(this, AltTarget, bSecondaryCandidate, UnpaddedHeadRadius,
+				true, nullptr)
+				&& NCFrameAllowHead(this, AltTarget, RewoundHeadLoc, UnpaddedHeadRadius))
 			{
-				// Construct hit result using REWOUND head position
 				float HitDist = (RewoundHeadLoc - SpawnLocation).Size()
 					- AltTarget->GetCapsuleComponent()->GetUnscaledCapsuleRadius();
-
 				Hit = FHitResult(AltTarget, AltTarget->GetCapsuleComponent(),
 					SpawnLocation + FireDir * FMath::Max(0.f, HitDist), -FireDir);
 
@@ -506,8 +527,10 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 			// hit can't be upgraded; a chest/feet claim is clamped back to the real head region). NO 2.5x
 			// inflation. Unclaimed / resent shots fall back to the stock capsule-relative head check.
 			// Calibrate the band with ncp.DebugHeads.
-			bool bHead = false;
-			if (C == ReceivedHitScanHitChar && !ReceivedHeadOffset.IsZero())
+			// A server-only historical slide contact already passed the unpadded
+			// head and ordering checks. Retain the same helmet and damage handling.
+			bool bHead = (C == VerifiedSlideHead);
+			if (!bHead && C == ReceivedHitScanHitChar && !ReceivedHeadOffset.IsZero())
 			{
 				const float kHeadBandLow  = CVarHeadBandLow.GetValueOnGameThread();   // centre within top [High..Low]u of capsule
 				const float kHeadBandHigh = CVarHeadBandHigh.GetValueOnGameThread();
@@ -540,7 +563,7 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 					HasClearPathToHeadSphereSurface(Hit.Location, HeadCentre,
 						UnpaddedHeadRadius));
 			}
-			else
+			else if (!bHead)
 			{
 				const bool bEffectiveHeadHit = C->IsHeadShot(Hit.Location,
 					FireDir, EffectiveHeadScale, UTOwner, PredictionTime);
@@ -555,6 +578,13 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 						UnpaddedHeadRadius));
 			}
 
+			// A rejected bonus leaves the already accepted body, its damage and
+			// the server's recorded shot result intact.
+			if (C != VerifiedSlideHead)
+			{
+				bHead = NCFrameValidateUpgrade(this, C, bHead,
+					C->HeadRadius * C->HeadScale * UnpaddedHeadScale, false, nullptr);
+			}
 			if (bHead)
 			{
 				bIsHeadShot = true;

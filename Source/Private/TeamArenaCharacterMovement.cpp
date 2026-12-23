@@ -10,6 +10,12 @@
 #include "Misc/App.h"                       // cached monotonic frame time
 
 
+// Only shorten normal ground batching for a negotiated frame
+// rifle at high connection speed. Never synthesize or combine saved moves.
+static TAutoConsoleVariable<int32> CVarNCFrameFastMoves(
+    TEXT("ncp.FrameFastMoves"),1,
+    TEXT("1: flush delayed ground moves near 120 Hz with a negotiated frame rifle at 72000+ netspeed."), ECVF_Default);
+
 // This prevents visual jitter when the server sends small corrections
 class FNetworkPredictionData_Client_TeamArena : public FNetworkPredictionData_Client_UTChar
 {
@@ -338,6 +344,16 @@ void UTeamArenaCharacterMovement::UTCallServerMove()
                            || IsFalling()
                            || Velocity.SizeSquared() > 1500.f * 1500.f;
         float NetMoveDelta = bNeedsHighRate ? 0.011f : 0.025f;
+        if (CVarNCFrameFastMoves.GetValueOnGameThread()==1 && IsMovingOnGround() &&
+            !MovementBaseUtility::UseRelativeLocation(UTCharacterOwner->GetMovementBase()) &&
+            Velocity.SizeSquared2D()>1.f)
+        {
+            extern bool NCNeedsFrameRotation(AUTCharacter*);
+            const APlayerController* Controller=Cast<APlayerController>(UTCharacterOwner->Controller);
+            const UNetConnection* Connection=Controller ? Controller->GetNetConnection() : nullptr;
+            if (Connection && Connection->CurrentNetSpeed>=72000 && NCNeedsFrameRotation(UTCharacterOwner))
+                NetMoveDelta=0.0082f;
+        }
 
         if (((NewMove->TimeStamp - ClientData->ClientUpdateTime) * CharacterOwner->GetWorldSettings()->GetEffectiveTimeDilation() < NetMoveDelta))
         {
@@ -383,7 +399,13 @@ void UTeamArenaCharacterMovement::UTCallServerMove()
         if (MoveToSend.IsValid() && (MoveToSend->TimeStamp > ClientData->ClientUpdateTime))
         {
             ClientData->ClientUpdateTime = MoveToSend->TimeStamp;
-            if (((FSavedMove_UTCharacter*)(MoveToSend.Get()))->NeedsRotationSent())
+            // Include the exact preceding move rotation for a negotiated shot.
+            // Never rewrite movement pitch/yaw to match the firing request.
+            extern bool NCNeedsFrameRotation(AUTCharacter*);
+            const bool bPriorView = i == ClientData->SavedMoves.Num() - 2 &&
+                ((FSavedMove_UTCharacter*)NewMove.Get())->bShotSpawned &&
+                NCNeedsFrameRotation(Cast<AUTCharacter>(CharacterOwner));
+            if (bPriorView || ((FSavedMove_UTCharacter*)(MoveToSend.Get()))->NeedsRotationSent())
             {
                 UTCharacterOwner->UTServerMoveSaved(MoveToSend->TimeStamp, MoveToSend->Acceleration, MoveToSend->GetCompressedFlags(), MoveToSend->SavedControlRotation.Yaw, MoveToSend->SavedControlRotation.Pitch);
             }
