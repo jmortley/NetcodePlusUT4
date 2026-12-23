@@ -146,7 +146,9 @@ Both team-elimination modes share the same spawn picker:
 
 ### HUD Editor
 
-On a network client, open the NCP scoreboard to see **Packet RTT** in the top right. Run `NetStats` in the console to see it above the network panel during play. To keep just the RTT visible, open `nchud` → **Optional Overlays** → **Packet RTT in play**, clear **Hide** and save. The `packet_rtt` layout entry controls the pinned readout.
+On Windows game clients, the top right of the NCP scoreboard shows **Ping (ICMP)** to your current game server. While the HUD is active, the client sends an asynchronous IPv4 echo every two seconds and shows the median of up to five successful replies. No extra server port is needed. If the first reply is pending, the last success is over five seconds old, or ICMP is unavailable, the label switches to **Packet RTT**. Editor and non-Windows clients always use Packet RTT.
+
+Run `NetStats` in the console to see **Packet RTT** above the network panel during play. To keep just the RTT visible, open `nchud` → **Optional Overlays** → **Packet RTT in play**, clear **Hide** and save. The `packet_rtt` layout entry controls the pinned readout.
 
 Packet RTT measures the local connection's average packet acknowledgment time in milliseconds. It updates about once a second and includes game packet scheduling. A dash means the first sample is pending or acknowledgments have gone quiet. While spectating, the reading still belongs to your connection. Offline games and replays hide it. The Ping column, team averages and gameplay prediction continue to use their existing measurements.
 

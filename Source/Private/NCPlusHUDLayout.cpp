@@ -36,6 +36,10 @@
 #include "Misc/FileHelper.h"
 #include "Engine/World.h"
 #include "Engine/DemoNetDriver.h"
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+#include "Icmp.h"
+#include "NCNetworkPing.inl"
+#endif
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/ConfigCacheIni.h"
@@ -2826,19 +2830,12 @@ namespace NCPlusHUDDrawCall
 		if (!HUD || !Canvas || !HUD->bShowUTHUD || !HUD->UTPlayerOwner
 			|| (!HUD->bShowHUD && HUD->UTPlayerOwner->bCinematicMode)) return;
 
-		// The layout toggle pins a live readout during play. Tab and NetStats
-		// always provide a comparison with UT's existing movement-based ping.
-		static const FName Alias(TEXT("packet_rtt"));
-		const FNCPlusHUDElement* Elem = FNCPlusHUDLayout::GetLive().Find(Alias);
-		const bool bPinned = !bScoreboardUp && Elem && !Elem->bHidden;
-		if (!bScoreboardUp && !bPinned && !HUD->UTPlayerOwner->bShowNetInfo) return;
-
 		// Use this world's connection even when spectating a different pawn.
 		UWorld* World = HUD->GetWorld();
 		if (!World || World->GetNetMode() != NM_Client
 			|| (World->DemoNetDriver && World->DemoNetDriver->IsPlaying())) return;
 		const UNetDriver* Driver = World->GetNetDriver();
-		const UNetConnection* Connection = Driver ? Driver->ServerConnection : nullptr;
+		UNetConnection* Connection = Driver ? Driver->ServerConnection : nullptr;
 		if (!Connection || Connection->State != USOCK_Open || Connection->InternalAck) return;
 
 		// AvgLag is seconds, initially 9999. UE retains its previous average in
@@ -2846,15 +2843,30 @@ namespace NCPlusHUDDrawCall
 		const float Seconds = Connection->AvgLag;
 		const bool bValid = FMath::IsFinite(Seconds) && Seconds >= 0.f && Seconds < 5.f
 			&& NCFireAnchorPolicy::AckIsRecent(Driver->Time, Connection->LastRecvAckTime);
-		const int32 Millis = bValid ? FMath::RoundToInt(Seconds * 1000.f) : INDEX_NONE;
+		// Keep a sample warm while Tab is closed. The pinned overlay and
+		// NetStats always retain the actual game packet measurement.
+		int32 NetworkMs = INDEX_NONE;
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+		if (bValid) NetworkMs = NCNetworkPing::Poll(Connection);
+#endif
+		static const FName Alias(TEXT("packet_rtt"));
+		const FNCPlusHUDElement* Elem = FNCPlusHUDLayout::GetLive().Find(Alias);
+		const bool bPinned = !bScoreboardUp && Elem && !Elem->bHidden;
+		if (!bScoreboardUp && !bPinned && !HUD->UTPlayerOwner->bShowNetInfo) return;
+
+		const bool bICMP = bScoreboardUp && NetworkMs != INDEX_NONE;
+		const int32 Millis = bICMP ? NetworkMs : (bValid ? FMath::RoundToInt(Seconds * 1000.f) : INDEX_NONE);
 
 		// Reformat only when the displayed value changes, even at high frame rates.
 		static int32 LastMillis = INDEX_NONE;
+		static bool bLastICMP = false;
 		static FString CachedLabel(TEXT("Packet RTT  --"));
-		if (LastMillis != Millis)
+		if (LastMillis != Millis || bLastICMP != bICMP)
 		{
-			CachedLabel = bValid ? FString::Printf(TEXT("Packet RTT  %d ms"), Millis) : FString(TEXT("Packet RTT  --"));
+			if (bICMP) CachedLabel = FString::Printf(TEXT("Ping (ICMP)  %d ms"), Millis);
+			else CachedLabel = bValid ? FString::Printf(TEXT("Packet RTT  %d ms"), Millis) : FString(TEXT("Packet RTT  --"));
 			LastMillis = Millis;
+			bLastICMP = bICMP;
 		}
 
 		UFont* Font = HUD->TinyFont ? HUD->TinyFont : HUD->SmallFont;
@@ -2868,7 +2880,7 @@ namespace NCPlusHUDDrawCall
 		FVector2D Pos;
 		if (bScoreboardUp)
 		{
-			// Keep the packet metric outside the player columns and team averages.
+			// The local readout is independent of player columns and team averages.
 			Pos = FVector2D(Canvas->ClipX - Width - 16.f * Unit, 12.f * Unit);
 		}
 		else

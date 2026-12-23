@@ -489,8 +489,8 @@ namespace NCPlusHUDDrawCall
 	 *  (see DrawDamageFlash note). */
 	NETCODEPLUS_API void DrawServerInfo(class AUTHUD* HUD, class UCanvas* Canvas);
 
-	/** Local packet ACK round trip. The scoreboard and NetStats show it automatically.
-	 *  The packet_rtt layout entry also enables it during ordinary play. */
+	/** Local scoreboard ping with a labelled packet RTT fallback.
+	 *  NetStats and the optional packet_rtt overlay always show packet RTT. */
 	NETCODEPLUS_API void DrawPacketRTT(class AUTHUD* HUD, class UCanvas* Canvas, bool bScoreboardUp);
 
 	/** WARMUP-ONLY spawn-point markers (learning aid — pre-aim angles / enemy
