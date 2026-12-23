@@ -880,7 +880,9 @@ void NCPlusForceModels::OutlinePlayers(UWorld* World, bool bSlowTick)
 	// Never outline the local viewer's own pawn (null while spectating -> outline everyone, which is fine).
 	const APawn* const LocalPawn = LocalPC ? LocalPC->GetPawn() : nullptr;
 
-	TMap<TWeakObjectPtr<AUTCharacter>, bool> Current;
+	// Rebuild membership and trace every target as before. Only the two maps'
+	// backing allocations survive the transition between frames.
+	static TMap<TWeakObjectPtr<AUTCharacter>, bool> Current;
 	{
 		FCollisionQueryParams TraceParams(FName(TEXT("NCPOutlineLOS")), /*bTraceComplex*/ true, LocalPawn);
 		for (TActorIterator<AUTCharacter> It(World); It; ++It)
@@ -921,7 +923,8 @@ void NCPlusForceModels::OutlinePlayers(UWorld* World, bool bSlowTick)
 		AUTCharacter* Ch = Prev.Key.Get();
 		if (Ch && !Ch->IsDead()) { Ch->SetOutlineLocal(false); }
 	}
-	GOutlined = MoveTemp(Current);
+	Swap(GOutlined, Current);
+	Current.Reset();
 }
 
 bool NCPlusForceModels::IsFourTeamGame(UWorld* World)

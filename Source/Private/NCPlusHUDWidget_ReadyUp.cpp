@@ -61,11 +61,10 @@ void UNCPlusHUDWidget_ReadyUp::Draw_Implementation(float DeltaTime)
 	}
 
 	const bool bReady = State->IsPlayerReady(PS);
-	const FString Prompt = State->bCountdownLocked
-		? TEXT("READINESS LOCKED - MATCH STARTING")
-		: (bReady ? TEXT("YOU ARE READY - F5 FOR READY MENU") : TEXT("PRESS F5 TO READY UP"));
-	const FString Count = FString::Printf(TEXT("%d / %d PLAYERS READY"),
-		State->ReadyCount, State->EligibleCount);
+	static const FText LockedPrompt = FText::FromString(TEXT("READINESS LOCKED - MATCH STARTING"));
+	static const FText ReadyPrompt = FText::FromString(TEXT("YOU ARE READY - F5 FOR READY MENU"));
+	static const FText WaitingPrompt = FText::FromString(TEXT("PRESS F5 TO READY UP"));
+	const FText& Prompt = State->bCountdownLocked ? LockedPrompt : (bReady ? ReadyPrompt : WaitingPrompt);
 	const FLinearColor PromptColor = State->bCountdownLocked
 		? FLinearColor(1.f, 1.f, 1.f, 1.f)
 		: (bReady ? FLinearColor(0.f, 0.97f, 1.f, 1.f)
@@ -80,19 +79,26 @@ void UNCPlusHUDWidget_ReadyUp::Draw_Implementation(float DeltaTime)
 	}
 
 	// Draw a one-pixel shadow so the prompt remains legible on bright maps.
-	DrawText(FText::FromString(Prompt), Size.X * 0.5f + 1.f, 1.f,
+	DrawText(Prompt, Size.X * 0.5f + 1.f, 1.f,
 		PromptFont, 1.f, 1.f, Shadow,
 		ETextHorzPos::Center, ETextVertPos::Top);
-	DrawText(FText::FromString(Prompt), Size.X * 0.5f, 0.f,
+	DrawText(Prompt, Size.X * 0.5f, 0.f,
 		PromptFont, 1.f, 1.f, PromptColor,
 		ETextHorzPos::Center, ETextVertPos::Top);
 
 	if (CountFont != nullptr)
 	{
-		DrawText(FText::FromString(Count), Size.X * 0.5f + 1.f, 31.f,
+		if (CachedReadyCount != State->ReadyCount || CachedEligibleCount != State->EligibleCount)
+		{
+			CachedReadyCount = State->ReadyCount;
+			CachedEligibleCount = State->EligibleCount;
+			CachedCountText = FText::FromString(FString::Printf(TEXT("%d / %d PLAYERS READY"),
+				CachedReadyCount, CachedEligibleCount));
+		}
+		DrawText(CachedCountText, Size.X * 0.5f + 1.f, 31.f,
 			CountFont, 1.f, 1.f, Shadow,
 			ETextHorzPos::Center, ETextVertPos::Top);
-		DrawText(FText::FromString(Count), Size.X * 0.5f, 30.f,
+		DrawText(CachedCountText, Size.X * 0.5f, 30.f,
 			CountFont, 1.f, 1.f, FLinearColor(1.f, 1.f, 1.f, 0.85f),
 			ETextHorzPos::Center, ETextVertPos::Top);
 	}

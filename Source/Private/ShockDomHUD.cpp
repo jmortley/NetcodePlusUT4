@@ -80,8 +80,8 @@ void AShockDomHUD::DrawHUD()
 			for (AShockDomControlPoint* P : Tmp) CachedPointsWeak.Add(P);
 		}
 
-		TArray<AShockDomControlPoint*> Points;
-		Points.Reserve(CachedPointsWeak.Num());
+		TArray<AShockDomControlPoint*>& Points = PointDrawScratch;
+		Points.Reset(CachedPointsWeak.Num());
 		for (const TWeakObjectPtr<AShockDomControlPoint>& WP : CachedPointsWeak)
 		{
 			if (AShockDomControlPoint* P = WP.Get()) Points.Add(P);
@@ -89,6 +89,7 @@ void AShockDomHUD::DrawHUD()
 
 		DrawControlPointIndicators(Points);
 		DrawControlPointWorldMarkers(Points);
+		Points.Reset();
 	}
 
 	// Held-pickup status (amp/berserk/siphon countdown + boot charges) — NCPlus mode only.
@@ -171,7 +172,7 @@ void AShockDomHUD::DrawControlPointIndicators(const TArray<AShockDomControlPoint
 			0.f, 0.f, 1.f, 1.f);
 
 		// Point label centered
-		FString Label = CP->PointLabel;
+		const FString& Label = CP->PointLabel;
 		float TextW, TextH;
 		float FontScale = RenderScale * 0.7f * CtrlScale;
 		Canvas->TextSize(SmallFont, Label, TextW, TextH, FontScale, FontScale);

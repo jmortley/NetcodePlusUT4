@@ -40,10 +40,7 @@
 #include "HAL/IConsoleManager.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Interfaces/IPluginManager.h"
-#if !UE_SERVER
-#include "Interfaces/IImageWrapper.h"
-#include "Interfaces/IImageWrapperModule.h"
-#endif
+#include "NCAbsoluteElimImage.h"
 #include "Modules/ModuleManager.h"
 
 // =============================================================================
@@ -1795,70 +1792,11 @@ namespace NCPlusHUDDrawCall
 
 		FAbsoluteElimTextures GAbsoluteElimTextures;
 
-		UTexture2D* LoadAbsoluteElimTexture(const TCHAR* RelativePath, bool bBlueVariant)
+		void LoadAbsoluteElimTeamPair(const TCHAR* RelativePath, UTexture2D* (&Pair)[2])
 		{
-#if !UE_SERVER
-			const FString FilePath = FPaths::Combine(
-				*FNCPlusHUDLayout::PluginResourcesDir(),
-				TEXT("AbsoluteElimHUD"),
-				RelativePath);
-			TArray<uint8> CompressedData;
-			if (!FFileHelper::LoadFileToArray(CompressedData, *FilePath)
-				|| CompressedData.Num() == 0)
-			{
-				return nullptr;
-			}
-
-			IImageWrapperModule& ImageWrapperModule =
-				FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
-			IImageWrapperPtr ImageWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::PNG);
-			const TArray<uint8>* RawData = nullptr;
-			if (!ImageWrapper.IsValid()
-				|| !ImageWrapper->SetCompressed(CompressedData.GetData(), CompressedData.Num())
-				|| !ImageWrapper->GetRaw(ERGBFormat::BGRA, 8, RawData)
-				|| !RawData)
-			{
-				return nullptr;
-			}
-
-			const int32 Width = ImageWrapper->GetWidth();
-			const int32 Height = ImageWrapper->GetHeight();
-			if (Width <= 0 || Height <= 0 || RawData->Num() != Width * Height * 4)
-			{
-				return nullptr;
-			}
-
-			TArray<uint8> Pixels = *RawData;
-			if (bBlueVariant)
-			{
-				// BGRA: exchanging B and R reproduces the original fixed red -> blue
-				// material treatment while preserving highlights and alpha.
-				for (int32 Pixel = 0; Pixel < Pixels.Num(); Pixel += 4)
-				{
-					Swap(Pixels[Pixel], Pixels[Pixel + 2]);
-				}
-			}
-
-			UTexture2D* Texture = UTexture2D::CreateTransient(Width, Height, PF_B8G8R8A8);
-			if (!Texture || !Texture->PlatformData || Texture->PlatformData->Mips.Num() == 0)
-			{
-				return nullptr;
-			}
-
-			Texture->SRGB = true;
-			Texture->NeverStream = true;
-			FTexture2DMipMap& Mip = Texture->PlatformData->Mips[0];
-			void* TextureData = Mip.BulkData.Lock(LOCK_READ_WRITE);
-			FMemory::Memcpy(TextureData, Pixels.GetData(), Pixels.Num());
-			Mip.BulkData.Unlock();
-			Texture->UpdateResource();
-			// The cache is not a UObject owner, so explicitly retain these six tiny
-			// session-lifetime textures across garbage collection.
-			Texture->AddToRoot();
-			return Texture;
-#else
-			return nullptr;
-#endif
+			const FNCAbsoluteElimImage Image(RelativePath);
+			Pair[0] = Image.CreateTexture();
+			Pair[1] = Image.CreateTexture(FNCAbsoluteElimImage::EVariant::BlueTeam);
 		}
 
 		bool EnsureAbsoluteElimTextures()
@@ -1867,16 +1805,12 @@ namespace NCPlusHUDDrawCall
 			if (!T.bTriedLoad)
 			{
 				T.bTriedLoad = true;
-				for (int32 Team = 0; Team < 2; ++Team)
-				{
-					const bool bBlue = (Team == 1);
-					T.NameBackground[Team] = LoadAbsoluteElimTexture(TEXT("UI-NamePlate-RED-Background.png"), bBlue);
-					T.NameBorder[Team] = LoadAbsoluteElimTexture(TEXT("UI-NamePlate-RED-Border.png"), bBlue);
-					T.ScoreBackground[Team] = LoadAbsoluteElimTexture(TEXT("UI-TeamScore-RED-Background.png"), bBlue);
-					T.ScoreBorder[Team] = LoadAbsoluteElimTexture(TEXT("UI-TeamScore-RED-Border.png"), bBlue);
-				}
-				T.HealthIcon = LoadAbsoluteElimTexture(TEXT("ALTSTEXHealthIcon.png"), false);
-				T.ArmorIcon = LoadAbsoluteElimTexture(TEXT("ALTSTEXArmorIcon.png"), false);
+				LoadAbsoluteElimTeamPair(TEXT("UI-NamePlate-RED-Background.png"), T.NameBackground);
+				LoadAbsoluteElimTeamPair(TEXT("UI-NamePlate-RED-Border.png"), T.NameBorder);
+				LoadAbsoluteElimTeamPair(TEXT("UI-TeamScore-RED-Background.png"), T.ScoreBackground);
+				LoadAbsoluteElimTeamPair(TEXT("UI-TeamScore-RED-Border.png"), T.ScoreBorder);
+				T.HealthIcon = FNCAbsoluteElimImage(TEXT("ALTSTEXHealthIcon.png")).CreateTexture();
+				T.ArmorIcon = FNCAbsoluteElimImage(TEXT("ALTSTEXArmorIcon.png")).CreateTexture();
 			}
 
 			return T.NameBackground[0] && T.NameBackground[1]

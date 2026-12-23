@@ -1007,21 +1007,10 @@ void AElimPlusHUD::DrawHUD()
 			if (Stats && UTPS)
 			{
 				FElimPipCache& PC = PipCacheByPS.FindOrAdd(UTPS);
-				const bool bHasOnlineId = UTPS->UniqueId.IsValid();
-				const bool bBotNameChanged = !bHasOnlineId
-					&& !PC.UidSourceName.Equals(UTPS->PlayerName, ESearchCase::CaseSensitive);
-				if (!PC.bUidValid || PC.bUidFromOnlineId != bHasOnlineId || bBotNameChanged)
-				{
-					// Refresh when a delayed human UniqueId replaces the provisional bot key.
-					PC.UidStr = bHasOnlineId
-						? UTPS->UniqueId.ToString()
-						: FString::Printf(TEXT("BOT:%s"), *UTPS->PlayerName);
-					PC.UidSourceName = bHasOnlineId ? FString() : UTPS->PlayerName;
-					PC.bUidValid = true;
-					PC.bUidFromOnlineId = bHasOnlineId;
-				}
-				const int32 ServerElo = Stats->GetEloForPlayer(PC.UidStr);
-				const int32 ServerDelta = Stats->GetEloDeltaForPlayer(PC.UidStr);
+				const FString& Key = PC.StatsKey.Resolve(UTPS->UniqueId, UTPS->PlayerName);
+				const FElimPlusStatsEntry* Rating = Stats->FindEntry(Key);
+				const int32 ServerElo = Rating ? Rating->Elo : 1400;
+				const int32 ServerDelta = Rating ? Rating->EloDeltaThisMatch : 0;
 
 				int32 DisplayElo = ServerElo;
 				int32 DisplayDelta = ServerDelta;
@@ -1977,10 +1966,8 @@ void AElimPlusHUD::DrawPreMatchTeamPreview()
 			if (!UTPS || UTPS->bOnlySpectator) continue;
 			if (UTPS->GetTeamNum() != TeamIdx) continue;
 
-			const FString Key = UTPS->UniqueId.IsValid()
-				? UTPS->UniqueId.ToString()
-				: FString::Printf(TEXT("BOT:%s"), *UTPS->PlayerName);
-			const int32 Elo = Stats ? Stats->GetEloForPlayer(Key) : 1400;
+			FElimPlusStatsKey& StatsKey = PipCacheByPS.FindOrAdd(UTPS).StatsKey;
+			const int32 Elo = Stats ? Stats->GetEloForPlayer(StatsKey.Resolve(UTPS->UniqueId, UTPS->PlayerName)) : 1400;
 			TeamStrength += Elo;
 
 			// Player name (left) + ELO (right of column)

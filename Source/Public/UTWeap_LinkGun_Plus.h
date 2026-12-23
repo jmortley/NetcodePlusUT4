@@ -7,6 +7,7 @@
 #include "Engine/CanvasRenderTarget2D.h"
 #include "UTWeap_LinkGun_Plus.generated.h"
 
+class FTextureResource;
 class UUTWeaponStateFiringLinkBeamPlus;
 class AUTProjectile;
 class UUTHUDWidget;
@@ -345,4 +346,24 @@ public:
 
 
     //virtual float GetHitValidationPredictionTime() const;
+
+private:
+    // Local display state only. Resource addresses are identity tokens, never dereferenced.
+    struct FLinkScreenState
+    {
+        TWeakObjectPtr<UCanvasRenderTarget2D> Target;
+        TWeakObjectPtr<UMaterialInstanceDynamic> MainMaterial;
+        TWeakObjectPtr<UMaterialInstanceDynamic> SideMaterial;
+        TWeakObjectPtr<UObject> Artwork;
+        const FTextureResource* TargetResource = nullptr;
+        const FTextureResource* KillResource = nullptr;
+        FLinearColor Color = FLinearColor::White;
+        int32 Heat = INDEX_NONE;
+        bool bKillImage = false;
+
+        bool CanReuse(const FLinkScreenState& Previous) const;
+    };
+
+    FLinkScreenState GetLinkScreenState() const;
+    FLinkScreenState LastPaintedScreen;
 };
