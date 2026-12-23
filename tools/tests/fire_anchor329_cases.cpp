@@ -1,6 +1,16 @@
 #include "NCFireAnchor.cpp"
 #include <limits>
 
+// The isolated anchor helper normally has no active click-frame reference.
+static bool UseFrameReference=false;
+bool NCFrameAnchorReference(FVector& serverEye,FVector& payloadEye,FRotator& aim) {
+    if (!UseFrameReference) return false;
+    serverEye=FVector(130.f,100.f,100.f);
+    payloadEye=FVector(131.f,100.f,100.f);
+    aim=FRotator(0.f,8.f,0.f);
+    return true;
+}
+
 struct Fixture {
     UWorld World,NextWorld;
     UNetDriver Driver;
@@ -75,6 +85,18 @@ int main() {
         Fixture f;f.Mark();
         CHECK(!NCFireAnchor::Resolve(&f.Weapon,&f.Pawn,0,1,f.Pawn.Stamp,f.Pawn.Eye,f.Pawn.Aim,0.04f,80.f,Inf).bValid);
         CHECK(f.World.Traces==0);
+    }
+    {
+        Fixture f;f.Mark();
+        UseFrameReference=true;
+        // Validate the scoped eyes and aim, but preserve the original muzzle in the anchor.
+        const FNCFireAnchor a=NCFireAnchor::Resolve(&f.Weapon,&f.Pawn,0,1,f.Pawn.Stamp,
+            FVector(181.f,100.f,100.f),FRotator(0.f,8.f,0.f),0.04f,80.f,0.125f);
+        CHECK(a.bValid && !a.bEnforce && Near(a.Origin.X,181.f) && f.World.Traces==1);
+        f.Pawn.Stamp+=0.01f;
+        f.Mark();
+        CHECK(!f.Resolve().bValid && f.World.Traces==1); // Marker yaw differs from frame yaw.
+        UseFrameReference=false;
     }
     {
         Fixture f;f.Mark();
