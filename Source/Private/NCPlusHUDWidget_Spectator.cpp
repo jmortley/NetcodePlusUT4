@@ -2,6 +2,8 @@
 #include "NCPlusHUDWidget_Spectator.h"
 
 #include "NCReadyUp.h"
+#include "UTCharacter.h"
+#include "UTDemoRecSpectator.h"
 #include "UTHUD.h"
 #include "UTGameState.h"
 #include "UTPlayerController.h"
@@ -10,6 +12,26 @@
 UNCPlusHUDWidget_Spectator::UNCPlusHUDWidget_Spectator(const FObjectInitializer& OI)
 	: Super(OI)
 {
+}
+
+bool UNCPlusHUDWidget_Spectator::ShouldDraw_Implementation(bool bShowScores)
+{
+	// Stock checks AreMenusOpen() before !HasMatchStarted(), enumerating all
+	// UMG widgets even when the menu result cannot change this decision.
+	AUTPlayerController* PC = UTHUDOwner ? UTHUDOwner->UTPlayerOwner : nullptr;
+	if (!PC || !UTGameState || !UTGameState->HasMatchStarted() || PC->IsA<AUTDemoRecSpectator>())
+	{
+		return Super::ShouldDraw_Implementation(bShowScores);
+	}
+
+	AUTPlayerState* PS = PC->UTPlayerState;
+	if (!PS || UTGameState->GetMatchState() == MatchState::PlayerIntro)
+	{
+		return false;
+	}
+	return UTGameState->IsMatchIntermission() || UTGameState->HasMatchEnded()
+		|| PS->bOnlySpectator || PS->bOutOfLives
+		|| (UTCharacterOwner ? UTCharacterOwner->IsDead() : PC->GetPawn() == nullptr);
 }
 
 FText UNCPlusHUDWidget_Spectator::GetSpectatorMessageText(FText& ShortMessage)

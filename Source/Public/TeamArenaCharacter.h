@@ -114,6 +114,10 @@ public:
 
     UPROPERTY()
     float SmoothedStabilityFactor = 1.0f;
+    // Save physical endpoints immediately. bJustTeleported can be cleared before PositionUpdated.
+    virtual bool TeleportTo(const FVector& DestLocation, const FRotator& DestRotation,
+        bool bIsATest = false, bool bNoCheck = false) override;
+
     // Override to decouple visual effects from standard UTPlayerController prediction
     virtual void FiringInfoUpdated() override;
 
@@ -260,6 +264,7 @@ protected:
 	mutable bool bSmoothedViewRotationInitialized = false;
 
 public:
+	const TArray<FNCSavedCapsulePosture>& OrderPostures() const { return SavedCapsulePostures; }
 	// Override to smooth rotation for spectators at high FPS
 	virtual FRotator GetViewRotation() const override;
 

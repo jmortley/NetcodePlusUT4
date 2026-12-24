@@ -6,6 +6,7 @@
 #include "NetcodePlus.h"
 #include "UnrealTournament.h"
 #include "UTTeamScoreboard.h"
+#include "ElimPlusStatsKey.h"
 #include "ElimPlusScoreboard.generated.h"
 
 class AElimPlusStatsReplicator;
@@ -122,6 +123,8 @@ private:
 
 	TArray<FCachedRosterEntry> CachedRoster;
 	TArray<FCachedRosterEntry> RosterScratch;
+	// Independent of snapshot copies. Each slot rechecks its current ID or bot name.
+	TArray<FElimPlusStatsKey> RosterStatsKeys;
 	TArray<int32> CachedTeamRosterIndices[2];
 	TMap<const AUTPlayerState*, int32> CachedRosterIndexByPlayer;
 	TArray<FString> CachedSpectatorNames;

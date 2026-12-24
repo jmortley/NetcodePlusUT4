@@ -12,6 +12,9 @@
 #include "Animation/AnimInstance.h"
 #include "UTRewardMessage.h"
 #include "UTCharacter.h"
+#include "Engine/Font.h"
+#include "Engine/Texture2D.h"
+#include "Materials/MaterialInstanceDynamic.h"
 
 
 
@@ -413,6 +416,7 @@ void AUTWeap_LinkGun_Plus::ServerProcessBeamHit_Implementation(AActor* HitActor,
 void AUTWeap_LinkGun_Plus::AttachToOwner_Implementation()
 {
 	Super::AttachToOwner_Implementation();
+	LastPaintedScreen.TargetResource = nullptr;
 
 	if (!IsRunningDedicatedServer() && Mesh != NULL && ScreenMaterialID < Mesh->GetNumMaterials())
 	{
@@ -429,9 +433,52 @@ void AUTWeap_LinkGun_Plus::AttachToOwner_Implementation()
 	}
 }
 
+bool AUTWeap_LinkGun_Plus::FLinkScreenState::CanReuse(const FLinkScreenState& Previous) const
+{
+	return TargetResource && TargetResource == Previous.TargetResource && Target == Previous.Target
+		&& MainMaterial == Previous.MainMaterial && SideMaterial == Previous.SideMaterial
+		&& Artwork == Previous.Artwork && KillResource == Previous.KillResource
+		&& bKillImage == Previous.bKillImage && Heat == Previous.Heat && Color == Previous.Color;
+}
+
+AUTWeap_LinkGun_Plus::FLinkScreenState AUTWeap_LinkGun_Plus::GetLinkScreenState() const
+{
+	FLinkScreenState State;
+	State.Target = ScreenTexture;
+	State.TargetResource = ScreenTexture ? ScreenTexture->Resource : nullptr;
+	State.MainMaterial = ScreenMI;
+	State.SideMaterial = SideScreenMI;
+	if (ScreenKillNotifyTexture && GetWorld()->TimeSeconds - LastClientKillTime < 2.5f)
+	{
+		State.bKillImage = true;
+		State.Artwork = ScreenKillNotifyTexture;
+		State.KillResource = ScreenKillNotifyTexture->Resource;
+		// Keep repainting while the image can change under the same texture object.
+		if (!State.KillResource || !ScreenKillNotifyTexture->IsFullyStreamedIn())
+		{
+			State.TargetResource = nullptr;
+		}
+	}
+	else
+	{
+		State.Artwork = ScreenFont;
+		if (bIsInCoolDown)
+		{
+			State.Color = FLinearColor::Red;
+		}
+		else
+		{
+			State.Heat = int32(100.f * FMath::Clamp(OverheatFactor, 0.1f, 1.f));
+			State.Color = OverheatFactor <= (IsFiring() ? 0.5f : 0.f) ? FLinearColor::Green : FLinearColor::Yellow;
+		}
+	}
+	return State;
+}
+
 void AUTWeap_LinkGun_Plus::UpdateScreenTexture(UCanvas* C, int32 Width, int32 Height)
 {
-	if (GetWorld()->TimeSeconds - LastClientKillTime < 2.5f && ScreenKillNotifyTexture != NULL)
+	const FLinkScreenState State = GetLinkScreenState();
+	if (State.bKillImage)
 	{
 		C->SetDrawColor(FColor::White);
 		C->DrawTile(ScreenKillNotifyTexture, 0.0f, 0.0f, float(Width), float(Height), 0.0f, 0.0f, ScreenKillNotifyTexture->GetSizeX(), ScreenKillNotifyTexture->GetSizeY());
@@ -447,18 +494,14 @@ void AUTWeap_LinkGun_Plus::UpdateScreenTexture(UCanvas* C, int32 Width, int32 He
 		RenderInfo.GlowInfo.GlowInnerRadius.X = 0.475f;
 		RenderInfo.GlowInfo.GlowInnerRadius.Y = 0.5f;
 
-		FString OverheatText = bIsInCoolDown ? TEXT("***") : FString::FromInt(int32(100.f * FMath::Clamp(OverheatFactor, 0.1f, 1.f)));
+		const FString OverheatText = State.Heat == INDEX_NONE ? TEXT("***") : FString::FromInt(State.Heat);
 		float XL, YL;
 		C->TextSize(ScreenFont, OverheatText, XL, YL);
 		if (!WordWrapper.IsValid())
 		{
 			WordWrapper = MakeShareable(new FCanvasWordWrapper());
 		}
-		FLinearColor ScreenColor = (OverheatFactor <= (IsFiring() ? 0.5f : 0.f)) ? FLinearColor::Green : FLinearColor::Yellow;
-		if (bIsInCoolDown)
-		{
-			ScreenColor = FLinearColor::Red;
-		}
+		const FLinearColor& ScreenColor = State.Color;
 		if (ScreenMI)
 		{
 			ScreenMI->SetVectorParameterValue(FName(TEXT("Screen Color")), ScreenColor);
@@ -479,6 +522,8 @@ void AUTWeap_LinkGun_Plus::UpdateScreenTexture(UCanvas* C, int32 Width, int32 He
 		Item.FontRenderInfo = RenderInfo;
 		C->DrawItem(Item);
 	}
+	// Only remember a repaint that reached the canvas callback.
+	LastPaintedScreen = State;
 }
 
 void AUTWeap_LinkGun_Plus::Removed()
@@ -589,7 +634,15 @@ void AUTWeap_LinkGun_Plus::Tick(float DeltaTime)
 
 	if (ScreenTexture != NULL && Mesh->IsRegistered() && GetWorld()->TimeSeconds - Mesh->LastRenderTime < 0.1f)
 	{
-		ScreenTexture->FastUpdateResource();
+		if (!GetLinkScreenState().CanReuse(LastPaintedScreen))
+		{
+			ScreenTexture->FastUpdateResource();
+		}
+	}
+	else
+	{
+		// Refresh when the mesh becomes visible again, even at the same heat.
+		LastPaintedScreen.TargetResource = nullptr;
 	}
 
 	if (UTOwner && (UTOwner->GetWeapon() == this) && MuzzleFlash.IsValidIndex(1) && MuzzleFlash[1] != NULL)

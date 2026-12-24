@@ -1914,6 +1914,8 @@ FVector ATeamArenaCharacter::GetDelayedShotPosition()
 	return Result;
 }
 
+#include "TeleportHistory.inl"
+
 void ATeamArenaCharacter::PositionUpdated(bool bShotSpawned)
 {
 	Super::PositionUpdated(bShotSpawned);
@@ -1929,29 +1931,10 @@ void ATeamArenaCharacter::PositionUpdated(bool bShotSpawned)
 	}
 
 	const float WorldTime = World->GetTimeSeconds();
-	FNCSavedCapsulePosture Posture;
-	Posture.Time = WorldTime;
-	Posture.HalfHeight = GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
-	Posture.bFloorSliding = UTCharacterMovement->bIsFloorSliding;
-	Posture.bTeleported = UTCharacterMovement->bJustTeleported;
-	if (Posture.bFloorSliding)
-	{
-		// Convert the movement clock's authoritative slide start to world time so
-		// posture and SavedPositions share one query domain.
-		const float SlideAge = FMath::Max(0.f,
-			UTCharacterMovement->GetCurrentMovementTime() -
-			UTCharacterMovement->FloorSlideTapTime);
-		Posture.SlideStartTime = WorldTime - SlideAge;
-	}
-	SavedCapsulePostures.Add(Posture);
-
-	// Match AUTCharacter::PositionUpdated: retain one sample beyond the age
-	// horizon so interpolation at the oldest legal rewind still has a bracket.
-	while (SavedCapsulePostures.Num() > 1 &&
-		SavedCapsulePostures[1].Time < WorldTime - MaxSavedPositionAge)
-	{
-		SavedCapsulePostures.RemoveAt(0, 1, false);
-	}
+	SavedCapsulePostures.Add(NCTeleportHistory::ReadPosture(this, WorldTime,
+		UTCharacterMovement->bJustTeleported));
+	NCTeleportHistory::Trim(SavedPositions, WorldTime - MaxSavedPositionAge);
+	NCTeleportHistory::Trim(SavedCapsulePostures, WorldTime - MaxSavedPositionAge);
 }
 
 bool ATeamArenaCharacter::GetRewindCapsulePosture(float PredictionTime,
@@ -1985,6 +1968,35 @@ bool ATeamArenaCharacter::GetRewindCapsulePosture(float PredictionTime,
 	for (int32 Index = SavedCapsulePostures.Num() - 1; Index >= 0; --Index)
 	{
 		const FNCSavedCapsulePosture& Older = SavedCapsulePostures[Index];
+		// The paired source and destination share a timestamp. The event belongs
+		// to the destination at that exact instant, even if no later move exists.
+		if (Older.Time == TargetTime && Older.bTeleported)
+		{
+			// Both histories append together on authority. Align from the
+			// newest end since old records may have been trimmed separately.
+			const int32 Marked = SavedPositions.Num() - (SavedCapsulePostures.Num() - Index);
+			if (!SavedPositions.IsValidIndex(Marked) || SavedPositions[Marked].Time != TargetTime ||
+				!SavedPositions[Marked].bTeleported)
+			{
+				return false;
+			}
+			const int32 Arrival = NCTeleportHistory::ExactArrival(SavedPositions, Marked);
+			const int32 PoseIndex = Index - (Marked - Arrival);
+			if (!SavedCapsulePostures.IsValidIndex(PoseIndex) ||
+				SavedCapsulePostures[PoseIndex].Time != TargetTime ||
+				!SavedCapsulePostures[PoseIndex].bTeleported)
+			{
+				return false;
+			}
+			const FNCSavedCapsulePosture& Post = SavedCapsulePostures[PoseIndex];
+			OutHalfHeight = Post.HalfHeight;
+			bOutFloorSliding = Post.bFloorSliding;
+			if (bOutFloorSliding)
+			{
+				OutSlideElapsed = FMath::Max(0.f, TargetTime - Post.SlideStartTime);
+			}
+			return true;
+		}
 		if (Older.Time >= TargetTime)
 		{
 			continue;
@@ -1996,7 +2008,7 @@ bool ATeamArenaCharacter::GetRewindCapsulePosture(float PredictionTime,
 		}
 
 		const FNCSavedCapsulePosture& Newer = SavedCapsulePostures[Index + 1];
-		if (Older.bTeleported || Newer.bTeleported ||
+		if (Newer.bTeleported ||
 			Older.bFloorSliding != Newer.bFloorSliding)
 		{
 			// A transition/teleport inside the interpolation bracket is not proof
@@ -2055,9 +2067,21 @@ FVector ATeamArenaCharacter::GetRewindLocation(float PredictionTime, AUTPlayerCo
         for (int32 i = SavedPositions.Num() - 1; i >= 0; i--)
         {
             TargetLocation = SavedPositions[i].Position;
+            // bTeleported describes the trip TO this sample. A paired source
+            // ends the left interval. At the jump itself use the arrival side.
+            if (SavedPositions[i].Time == TargetTime && SavedPositions[i].bTeleported)
+            {
+                const int32 Arrival = NCTeleportHistory::ExactArrival(SavedPositions, i);
+                TargetLocation = SavedPositions[Arrival].Position;
+                bTeleported = true;
+                PrePosition = Arrival > 0 ? SavedPositions[Arrival-1].Position : TargetLocation;
+                PostPosition = TargetLocation;
+                Percent = 1.f;
+                break;
+            }
             if (SavedPositions[i].Time < TargetTime)
             {
-                if (!SavedPositions[i].bTeleported && (i < SavedPositions.Num() - 1))
+                if (i + 1 < SavedPositions.Num() && !SavedPositions[i + 1].bTeleported)
                 {
                     PrePosition = SavedPositions[i].Position;
                     PostPosition = SavedPositions[i + 1].Position;
@@ -2074,7 +2098,9 @@ FVector ATeamArenaCharacter::GetRewindLocation(float PredictionTime, AUTPlayerCo
                 }
                 else
                 {
-                    bTeleported = SavedPositions[i].bTeleported;
+                    // Unpaired discontinuity: use the last known pre-jump
+                    // position. Never construct a point on the connecting line.
+                    bTeleported = i + 1 < SavedPositions.Num() && SavedPositions[i+1].bTeleported;
                 }
                 break;
             }

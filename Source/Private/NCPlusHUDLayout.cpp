@@ -1,6 +1,7 @@
 // NCPlusHUDLayout — implementation. JSON I/O + alias map + apply-to-widgets pass.
 #include "NCPlusHUDLayout.h"
 #include "NCPlusHUDPresets.h"
+#include "NCFireAnchorPolicy.h"
 #include "ElimPlusHUD.h"
 #include "NCPlusXTDMReplicator.h"
 #include "UnrealTournament.h"
@@ -22,6 +23,8 @@
 #include "UTMutator.h"              // IsInstagibMatch: replicated MutInstagibNCP walk
 #include "CTFStatsReplicator.h"     // IsInstagibMatch: replicated bIsInstagibMatch fallback
 #include "Engine/Canvas.h"
+#include "Engine/NetConnection.h"
+#include "Engine/NetDriver.h"
 #include "Engine/Texture2D.h"
 #include "CanvasItem.h"
 #include "SceneInterface.h"
@@ -33,14 +36,15 @@
 #include "Misc/FileHelper.h"
 #include "Engine/World.h"
 #include "Engine/DemoNetDriver.h"
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+#include "NCNetworkPingWorker.h"
+#include "NCNetworkPing.inl"
+#endif
 #include "HAL/FileManager.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Interfaces/IPluginManager.h"
-#if !UE_SERVER
-#include "Interfaces/IImageWrapper.h"
-#include "Interfaces/IImageWrapperModule.h"
-#endif
+#include "NCAbsoluteElimImage.h"
 #include "Modules/ModuleManager.h"
 
 // =============================================================================
@@ -1140,6 +1144,7 @@ namespace NCPlusHUDAliases
 			// who want server attribution baked into clips. Honors font / font_scale /
 			// color_text / opacity.
 			T.Emplace(TEXT("server_info"),      FString(),                                                                       FText::FromString(TEXT("Server Name Plate")),  true,  ENCPlusHUDAnchor::TopLeft,     FVector2D(20.f, 14.f));
+			T.Emplace(TEXT("packet_rtt"),       FString(),                                                                       FText::FromString(TEXT("Packet RTT in play")), true,  ENCPlusHUDAnchor::TopLeft,     FVector2D(16.f, 230.f));
 			T.Emplace(TEXT("scorebar"),         FString(),                                                                       FText::FromString(TEXT("Score Bar / Clock")),  true,  ENCPlusHUDAnchor::TopCenter);
 			// Spectator/caster-only 1vX card. The renderer owns the spectator gate;
 			// this draw-call alias supplies position, scale, opacity and Hide.
@@ -1791,70 +1796,11 @@ namespace NCPlusHUDDrawCall
 
 		FAbsoluteElimTextures GAbsoluteElimTextures;
 
-		UTexture2D* LoadAbsoluteElimTexture(const TCHAR* RelativePath, bool bBlueVariant)
+		void LoadAbsoluteElimTeamPair(const TCHAR* RelativePath, UTexture2D* (&Pair)[2])
 		{
-#if !UE_SERVER
-			const FString FilePath = FPaths::Combine(
-				*FNCPlusHUDLayout::PluginResourcesDir(),
-				TEXT("AbsoluteElimHUD"),
-				RelativePath);
-			TArray<uint8> CompressedData;
-			if (!FFileHelper::LoadFileToArray(CompressedData, *FilePath)
-				|| CompressedData.Num() == 0)
-			{
-				return nullptr;
-			}
-
-			IImageWrapperModule& ImageWrapperModule =
-				FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
-			IImageWrapperPtr ImageWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::PNG);
-			const TArray<uint8>* RawData = nullptr;
-			if (!ImageWrapper.IsValid()
-				|| !ImageWrapper->SetCompressed(CompressedData.GetData(), CompressedData.Num())
-				|| !ImageWrapper->GetRaw(ERGBFormat::BGRA, 8, RawData)
-				|| !RawData)
-			{
-				return nullptr;
-			}
-
-			const int32 Width = ImageWrapper->GetWidth();
-			const int32 Height = ImageWrapper->GetHeight();
-			if (Width <= 0 || Height <= 0 || RawData->Num() != Width * Height * 4)
-			{
-				return nullptr;
-			}
-
-			TArray<uint8> Pixels = *RawData;
-			if (bBlueVariant)
-			{
-				// BGRA: exchanging B and R reproduces the original fixed red -> blue
-				// material treatment while preserving highlights and alpha.
-				for (int32 Pixel = 0; Pixel < Pixels.Num(); Pixel += 4)
-				{
-					Swap(Pixels[Pixel], Pixels[Pixel + 2]);
-				}
-			}
-
-			UTexture2D* Texture = UTexture2D::CreateTransient(Width, Height, PF_B8G8R8A8);
-			if (!Texture || !Texture->PlatformData || Texture->PlatformData->Mips.Num() == 0)
-			{
-				return nullptr;
-			}
-
-			Texture->SRGB = true;
-			Texture->NeverStream = true;
-			FTexture2DMipMap& Mip = Texture->PlatformData->Mips[0];
-			void* TextureData = Mip.BulkData.Lock(LOCK_READ_WRITE);
-			FMemory::Memcpy(TextureData, Pixels.GetData(), Pixels.Num());
-			Mip.BulkData.Unlock();
-			Texture->UpdateResource();
-			// The cache is not a UObject owner, so explicitly retain these six tiny
-			// session-lifetime textures across garbage collection.
-			Texture->AddToRoot();
-			return Texture;
-#else
-			return nullptr;
-#endif
+			const FNCAbsoluteElimImage Image(RelativePath);
+			Pair[0] = Image.CreateTexture();
+			Pair[1] = Image.CreateTexture(FNCAbsoluteElimImage::EVariant::BlueTeam);
 		}
 
 		bool EnsureAbsoluteElimTextures()
@@ -1863,16 +1809,12 @@ namespace NCPlusHUDDrawCall
 			if (!T.bTriedLoad)
 			{
 				T.bTriedLoad = true;
-				for (int32 Team = 0; Team < 2; ++Team)
-				{
-					const bool bBlue = (Team == 1);
-					T.NameBackground[Team] = LoadAbsoluteElimTexture(TEXT("UI-NamePlate-RED-Background.png"), bBlue);
-					T.NameBorder[Team] = LoadAbsoluteElimTexture(TEXT("UI-NamePlate-RED-Border.png"), bBlue);
-					T.ScoreBackground[Team] = LoadAbsoluteElimTexture(TEXT("UI-TeamScore-RED-Background.png"), bBlue);
-					T.ScoreBorder[Team] = LoadAbsoluteElimTexture(TEXT("UI-TeamScore-RED-Border.png"), bBlue);
-				}
-				T.HealthIcon = LoadAbsoluteElimTexture(TEXT("ALTSTEXHealthIcon.png"), false);
-				T.ArmorIcon = LoadAbsoluteElimTexture(TEXT("ALTSTEXArmorIcon.png"), false);
+				LoadAbsoluteElimTeamPair(TEXT("UI-NamePlate-RED-Background.png"), T.NameBackground);
+				LoadAbsoluteElimTeamPair(TEXT("UI-NamePlate-RED-Border.png"), T.NameBorder);
+				LoadAbsoluteElimTeamPair(TEXT("UI-TeamScore-RED-Background.png"), T.ScoreBackground);
+				LoadAbsoluteElimTeamPair(TEXT("UI-TeamScore-RED-Border.png"), T.ScoreBorder);
+				T.HealthIcon = FNCAbsoluteElimImage(TEXT("ALTSTEXHealthIcon.png")).CreateTexture();
+				T.ArmorIcon = FNCAbsoluteElimImage(TEXT("ALTSTEXArmorIcon.png")).CreateTexture();
 			}
 
 			return T.NameBackground[0] && T.NameBackground[1]
@@ -2881,6 +2823,76 @@ namespace NCPlusHUDDrawCall
 				PC->ConsoleCommand(TEXT("HighResShot 2"));
 			}
 		}
+	}
+
+	void DrawPacketRTT(AUTHUD* HUD, UCanvas* Canvas, bool bScoreboardUp)
+	{
+		if (!HUD || !Canvas || !HUD->bShowUTHUD || !HUD->UTPlayerOwner
+			|| (!HUD->bShowHUD && HUD->UTPlayerOwner->bCinematicMode)) return;
+
+		// Use this world's connection even when spectating a different pawn.
+		UWorld* World = HUD->GetWorld();
+		if (!World || World->GetNetMode() != NM_Client
+			|| (World->DemoNetDriver && World->DemoNetDriver->IsPlaying())) return;
+		const UNetDriver* Driver = World->GetNetDriver();
+		UNetConnection* Connection = Driver ? Driver->ServerConnection : nullptr;
+		if (!Connection || Connection->State != USOCK_Open || Connection->InternalAck) return;
+
+		// AvgLag is seconds, initially 9999. UE retains its previous average in
+		// empty intervals. Recent ACK traffic is a liveness check, not a sample date.
+		const float Seconds = Connection->AvgLag;
+		const bool bValid = FMath::IsFinite(Seconds) && Seconds >= 0.f && Seconds < 5.f
+			&& NCFireAnchorPolicy::AckIsRecent(Driver->Time, Connection->LastRecvAckTime);
+		// Keep a sample warm while Tab is closed. The pinned overlay and
+		// NetStats always retain the actual game packet measurement.
+		int32 NetworkMs = INDEX_NONE;
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+		if (bValid) NetworkMs = NCNetworkPing::Poll(Connection);
+#endif
+		static const FName Alias(TEXT("packet_rtt"));
+		const FNCPlusHUDElement* Elem = FNCPlusHUDLayout::GetLive().Find(Alias);
+		const bool bPinned = !bScoreboardUp && Elem && !Elem->bHidden;
+		if (!bScoreboardUp && !bPinned && !HUD->UTPlayerOwner->bShowNetInfo) return;
+
+		const bool bICMP = bScoreboardUp && NetworkMs != INDEX_NONE;
+		const int32 Millis = bICMP ? NetworkMs : (bValid ? FMath::RoundToInt(Seconds * 1000.f) : INDEX_NONE);
+
+		// Reformat only when the displayed value changes, even at high frame rates.
+		static int32 LastMillis = INDEX_NONE;
+		static bool bLastICMP = false;
+		static FString CachedLabel(TEXT("Packet RTT  --"));
+		if (LastMillis != Millis || bLastICMP != bICMP)
+		{
+			if (bICMP) CachedLabel = FString::Printf(TEXT("Ping (ICMP)  %d ms"), Millis);
+			else CachedLabel = bValid ? FString::Printf(TEXT("Packet RTT  %d ms"), Millis) : FString(TEXT("Packet RTT  --"));
+			LastMillis = Millis;
+			bLastICMP = bICMP;
+		}
+
+		UFont* Font = HUD->TinyFont ? HUD->TinyFont : HUD->SmallFont;
+		if (bPinned) Font = NCPlusHUDFonts::Resolve(Alias, HUD, Font);
+		if (!Font) return;
+		const float Unit = Canvas->ClipY / 1080.f;
+		const float Scale = bPinned ? Unit * GetScale(Alias) * NCPlusHUDFonts::ResolveScale(Alias) : Unit;
+		FText Label;
+		float Width, Height;
+		ResolveStableText(Canvas, Font, CachedLabel, Scale, Scale, Label, Width, Height);
+		FVector2D Pos;
+		if (bScoreboardUp)
+		{
+			// The local readout is independent of player columns and team averages.
+			Pos = FVector2D(Canvas->ClipX - Width - 16.f * Unit, 12.f * Unit);
+		}
+		else
+		{
+			// Stock NetStats starts at 25% of the viewport height.
+			const FVector2D DefaultPos = NCPlusHUDAliases::GetStockOffset(Alias) * Unit;
+			Pos = bPinned ? ResolveScreenPos(Alias, Canvas, DefaultPos) : DefaultPos;
+		}
+		const FLinearColor DefaultColor(0.85f, 0.85f, 0.85f, 1.f);
+		const FLinearColor Color = bPinned ? Elem->GetExtraColor(TEXT("color_text"), DefaultColor) : DefaultColor;
+		DrawOutlinedText(Canvas, Font, Label, Pos.X, Pos.Y, Scale, Color, FLinearColor::Black,
+			bPinned ? GetOpacity(Alias) : 1.f);
 	}
 
 	// =============================================================================

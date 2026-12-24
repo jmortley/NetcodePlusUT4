@@ -25,5 +25,9 @@ private:
 	UPROPERTY(Transient)
 	mutable TWeakObjectPtr<ANCReadyUpState> CachedReadyUpState;
 
+	int32 CachedReadyCount = INDEX_NONE;
+	int32 CachedEligibleCount = INDEX_NONE;
+	FText CachedCountText;
+
 	ANCReadyUpState* GetReadyUpState() const;
 };

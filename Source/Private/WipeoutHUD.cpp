@@ -1063,6 +1063,7 @@ void AWipeoutHUD::DrawHUD()
 	// server_info first so the damage flash tints over it; flash must be LAST so
 	// it covers every HUD pixel.
 	NCPlusHUDDrawCall::DrawServerInfo(this, Canvas);
+	NCPlusHUDDrawCall::DrawPacketRTT(this, Canvas, bScoreboardIsUp);
 	NCPlusHUDDrawCall::DrawDamageFlash(this, Canvas);
 }
 

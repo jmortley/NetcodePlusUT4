@@ -1,5 +1,6 @@
 // NetcodePlus.cpp
 #include "NetcodePlus.h"
+#include "NCNetworkPingWorker.h"
 #include "NCClientFireTiming.h"
 #include "NCFireAnchor.h"
 #include "NCAimTrainerLocalHttp.h"
@@ -1376,6 +1377,9 @@ void FNetcodePlus::StartupModule()
 	{
 		return;
 	}
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+    if (!IsRunningDedicatedServer()) NCNetworkPingWorker::Startup();
+#endif
     NCClientFireTiming::Startup();
     NCFireAnchor::Startup();
 
@@ -1678,6 +1682,9 @@ void FNetcodePlus::StartupModule()
 
 void FNetcodePlus::ShutdownModule()
 {
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+    NCNetworkPingWorker::Shutdown();
+#endif
     // Stop private credential-bearing requests before the module/UObjects go away.
     if (!ShutdownNCAimTrainerLocalHttp())
     {

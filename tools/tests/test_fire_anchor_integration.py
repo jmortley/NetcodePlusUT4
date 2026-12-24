@@ -165,7 +165,21 @@ class FireAnchorIntegrationTests(unittest.TestCase):
         fire = native_function(source, 'void AUTWeaponFix::FireShot')
         self.assertLess(fire.index('anchor_expired_before_dispatch'), fire.index('LiveContext->bShotDispatched = true'))
         self.assertLess(fire.index('FFireAnchorScope AnchorScope'), fire.rindex('Super::FireShot();'))
-        self.assertIn('ClientHeadOffset, ClientMoveTime, ClientFireLoc', fire)
+        # Only the conditional frame offer uses a negative stamp. The normal
+        # commit and its one retry record must carry the same fallback shot.
+        offer = 'ClientRot, ClientHitChar, ZOffset, ClientHeadOffset, -ClientMoveTime, ClientFireLoc'
+        wire = 'WireRot, WireClaim, ZOffset, WireHead, ClientMoveTime, WireOrigin'
+        args = 'CurrentFireMode, NextEventIndex, ClientTimestamp, '
+        calls = ' '.join(fire.split())
+        self.assertIn('ServerStartFireFixed(' + args + offer + ');', calls)
+        self.assertIn('ServerStartFireFixed(' + args + wire + ');', calls)
+        self.assertIn('QueueResendStartFireFixed(' + args + wire + ');', calls)
+        self.assertEqual(calls.count('QueueResendStartFireFixed('), 1)
+        self.assertLess(calls.index(offer), calls.index(wire))
+        self.assertIn('WireRot = LocalFrame.bView ? Ordinary.Aim : ClientRot', calls)
+        self.assertIn('WireClaim = LocalFrame.bView ? Ordinary.Claim.Get() : ClientHitChar', calls)
+        self.assertIn('WireHead = LocalFrame.bView ? Ordinary.Head : ClientHeadOffset', calls)
+        self.assertIn('WireOrigin = LocalFrame.bView ? Ordinary.Origin : ClientFireLoc', calls)
         self.assertLess(fire.index('329_protocol_not_confirmed_at_dispatch'), fire.index('LiveContext->bShotDispatched = true'))
         retry = native_function(source, 'void AUTWeaponFix::ResendNextFireEventFixed')
         self.assertIn('Event.ClientMoveTime, Event.ClientFireLoc', retry)

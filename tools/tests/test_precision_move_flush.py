@@ -42,6 +42,7 @@ struct FVector {
     bool operator!=(const FVector& other) const { return !Equals(other, 0.f); }
     float operator|(const FVector& other) const { return X*other.X + Y*other.Y + Z*other.Z; }
     float SizeSquared() const { return *this | *this; }
+    float SizeSquared2D() const { return X*X + Y*Y; }
 };
 struct FRotator { float Pitch = 0.f, Yaw = 0.f, Roll = 0.f; };
 struct FMath {
@@ -100,7 +101,16 @@ struct APlayerCameraManager {
     bool bUseClientSideCameraUpdates = true, bShouldSendClientSideCameraUpdate = false;
 };
 struct AController { virtual ~AController() = default; };
-struct APlayerController : AController { APlayerCameraManager* PlayerCameraManager = nullptr; };
+struct UNetConnection { int32 CurrentNetSpeed = 72000; };
+struct APlayerController : AController {
+    APlayerCameraManager* PlayerCameraManager = nullptr;
+    UNetConnection* Connection = nullptr;
+    UNetConnection* GetNetConnection() const { return Connection; }
+};
+struct FastMoveSetting {
+    int32 Value = 1;
+    int32 GetValueOnGameThread() const { return Value; }
+} CVarNCFrameFastMoves;
 struct WorldSettings { float GetEffectiveTimeDilation() const { return 1.f; } };
 struct BasedMovement { FName BoneName; FVector Location; };
 struct ACharacter {
@@ -121,6 +131,7 @@ struct Event {
 };
 struct AUTCharacter : ACharacter {
     ENetRole Role = ROLE_AutonomousProxy;
+    bool FrameRifle = false;
     bool Local = true, Dead = false, bClientUpdating = false;
     FVector Location;
     UPrimitiveComponent* Base = nullptr;
@@ -146,6 +157,7 @@ struct AUTCharacter : ACharacter {
         Events.back().Location = location; Events.back().Base = base; Events.back().Bone = bone;
     }
 };
+bool NCNeedsFrameRotation(AUTCharacter* pawn) { return pawn && pawn->FrameRifle; }
 template<class T, class U> T* Cast(U* value) { return dynamic_cast<T*>(value); }
 struct UUTCharacterMovement {
     bool CanDelaySendingMove(const FSavedMovePtr&);
@@ -161,6 +173,7 @@ struct UTeamArenaCharacterMovement : UUTCharacterMovement {
     float LastPreparedMoveTimeStamp = -1.f;
     ENetMode GetNetMode() const { return NetMode; }
     bool IsFalling() const { return Falling; }
+    bool IsMovingOnGround() const { return !Falling; }
     uint8 PackNetworkMovementMode() const { return PackedMode; }
     FNetworkPredictionData_Client_Character* GetPredictionData_Client_Character() { return Data; }
     bool FlushPendingMoveForShot();
@@ -178,11 +191,14 @@ struct Fixture {
     FNetworkPredictionData_Client_Character Data;
     AUTCharacter Character;
     APlayerController Controller;
+    UNetConnection Connection;
     APlayerCameraManager Camera;
     UPrimitiveComponent Base;
     FSavedMove_UTCharacter Move, Older, Ack;
     Fixture() {
         GFrameCounter = 100;
+        CVarNCFrameFastMoves.Value = 1;
+        Controller.Connection = &Connection;
         Movement.CharacterOwner = &Character; Movement.Data = &Data;
         Character.Controller = &Controller; Controller.PlayerCameraManager = &Camera;
         Move.TimeStamp = Data.CurrentTimeStamp;
@@ -307,6 +323,47 @@ void QueuedBacklog() {
     Require(!f.Older.bShotSpawned && f.Move.bShotSpawned,
         "flush marked a prior queued move instead of the fresh frame");
 }
+void FastMoveCadence() {
+    // Start at zero to avoid rounding the threshold when subtracting timestamps.
+    for (int which = 0; which < 8; ++which) {
+        Fixture f;
+        f.Character.FrameRifle = true;
+        f.Movement.Velocity.X = 940.f;
+        f.Data.ClientUpdateTime = 0.f;
+        float interval = 0.025f;
+        switch (which) {
+            case 0: interval = 0.0082f; break;  // eligible at exactly 72000
+            case 1: f.Connection.CurrentNetSpeed = 71999; break;
+            case 2: f.Character.FrameRifle = false; break;
+            case 3: CVarNCFrameFastMoves.Value = 0; break;
+            case 4: f.Controller.Connection = nullptr; break;
+            case 5: f.Character.Base = &f.Base; f.Base.Relative = true; break;
+            case 6: f.Movement.Velocity.X = 0.f; break;
+            case 7: f.Movement.Falling = true; interval = 0.011f; break;
+        }
+        f.Move.TimeStamp = f.Data.CurrentTimeStamp = interval - 0.00001f;
+        f.Prepare();
+        f.Move.TimeStamp = f.Data.CurrentTimeStamp = interval;
+        f.Movement.UTCallServerMove();
+        Require(f.Character.Events.size() == 1 && f.Character.Events[0].Kind == "full"
+            && f.Data.ClientUpdateTime == interval, "move was delayed past its batch threshold");
+    }
+}
+void FrameBacklog() {
+    Fixture f; f.Character.FrameRifle = true;
+    FSavedMove_UTCharacter first;
+    first.TimeStamp = 1.001f; f.Older.TimeStamp = 1.002f;
+    f.Older.SavedControlRotation.Yaw = 21.f; f.Older.SavedControlRotation.Pitch = 7.f;
+    f.Data.SavedMoves.Items = {&first, &f.Older, &f.Move};
+    f.Prepare(); Require(f.Flush(), "negotiated shot flush failed");
+    const auto& events = f.Character.Events;
+    Require(events.size() == 3 && events[0].Kind == "quick" && events[1].Kind == "saved"
+        && events[2].Kind == "full", "only the immediately preceding move needs extra rotation");
+    Require(events[1].Yaw == 21.f && events[1].Pitch == 7.f && events[2].Yaw == 37.f
+        && events[2].Pitch == -12.f, "prior and firing frame rotations were mixed");
+    Require(!first.bShotSpawned && !f.Older.bShotSpawned && f.Move.bShotSpawned,
+        "frame shot marker applied to the wrong move");
+}
 int main(int argc, char** argv) {
     Require(argc == 2, "one case required"); const std::string name(argv[1]);
     if (name == "fresh") FreshFlush();
@@ -316,6 +373,8 @@ int main(int argc, char** argv) {
     else if (name == "guards") Rejections();
     else if (name == "base") RelativeBase();
     else if (name == "backlog") QueuedBacklog();
+    else if (name == "cadence") FastMoveCadence();
+    else if (name == "rotation") FrameBacklog();
     else Require(false, "unknown case");
 }
 '''
@@ -382,6 +441,12 @@ class PrecisionMoveFlushTests(unittest.TestCase):
     def test_prior_queued_frames_send_first_without_acquiring_shot_marker(self):
         self.run_case("backlog")
 
+    def test_negotiated_ground_cadence_threshold_and_fallbacks(self):
+        self.run_case("cadence")
+
+    def test_negotiated_shot_preserves_prior_and_current_rotations(self):
+        self.run_case("rotation")
+
 
 class PrecisionMoveFlushIntegrationTests(unittest.TestCase):
     def test_only_client_precision_hitscan_initial_fire_has_flush_hook(self):
@@ -397,8 +462,10 @@ class PrecisionMoveFlushIntegrationTests(unittest.TestCase):
             self.assertIn(required, block)
         self.assertIn("CVarFlushMoveBeforePrecisionFire.GetValueOnGameThread() != 0", block)
         self.assertEqual(weapon.count("->FlushPendingMoveForShot()"), 1)
+        # The optional frame offer and the ordinary commit must both follow the flush.
+        self.assertEqual(client.count("ServerStartFireFixed("), 2)
         self.assertLess(client.index("->FlushPendingMoveForShot()"),
-                        client.index("\n\t\tServerStartFireFixed("))
+                        client.index("ServerStartFireFixed("))
         for signature in ("void AUTWeaponFix::QueueResendStartFireFixed",
                           "void AUTWeaponFix::ResendServerStartFireFixed_Implementation"):
             self.assertNotIn("FlushPendingMoveForShot", native_function(weapon, signature))

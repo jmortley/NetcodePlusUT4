@@ -4,8 +4,8 @@ A UT4 plugin focused on improving netcode feel and adding new game modes for com
 
 Built on UE4 4.15 (UT4 fork, CL-3525360). Targets up to 720Hz on modern hardware.
 
-**Current build: 329.** Players install NetcodePlus and stay current through the community
-**[NetcodePlus launcher](https://github.com/jmortley/netcodeplus-launcher)** — it keeps the client DLL and
+**Current build: 329** (latest update December 23, 2026). Players install NetcodePlus and stay current through the
+**[UT Community Launcher](https://github.com/jmortley/netcodeplus-launcher)** — it keeps the client DLL and
 the game-mode content paks up to date, so there's nothing to hand-copy. Running a server? The companion
 **[Server Admin Guide](SERVER-ADMINS.md)** has the full install / cvar / ruleset reference.
 
@@ -42,11 +42,16 @@ scoring rule, the server setup and approval, and the validation limits.
 
 ### Netcode
 
+- **Click-frame shots (December 2026)** — the instagib rifle, sniper rifle and Shock primary fire with the view your screen showed on the frame you pressed fire. Before, a shot could use slightly later mouse movement than the screen showed, so a flick right after the click could pull it off the target. The client sends that frame's view beside the normal fire request, and the server applies it only after its own checks; otherwise the shot takes the normal path. Active when both the server and the player have the December 2026 build; older peers mix safely and fall back. The gain is largest up to about 80 ms ping; around 120 ms shots register about as often as before. Based on the click-frame shooting [InstaGibPlus](https://github.com/rxut/InstaGibPlus) added for UT99 in December 2026, rebuilt for UE4. Switches: `ncp.FrameShot`, and `ncp.FrameShock` for regular Shock primary.
+- **Server order check (December 2026)** — before a hit from those weapons is awarded, the server re-checks it at the shooter's full round-trip time against solid world and nearer players, using each player's recorded movement and slide posture. A hit past a wall edge or through another player is refused. `ncp.OrderPolicy` (default 5).
+- **Faster ground movement updates (December 2026)** — while you hold one of those weapons, run on the ground and have a net rate of 72000 or more, the client sends movement about every 8 ms instead of every 25 ms, so the server's history of where you were is fresh when someone shoots at you. Client-side, `ncp.FrameFastMoves`.
+- **Teleporter-aware position history (December 2026)** — rewinding a target to the instant it took a teleporter uses the arrival side, never a point on the line between the two ends.
+- **Sliding-head validation (December 2026)** — sniper headshots on a sliding player are validated against the slide posture at the shot's time, and a sliding player's head nearer along the ray takes or blocks the shot.
 - **Server-side capsule rewind for hit validation** — every shot is validated against rewound target capsules at the time of fire, scaled by ping. Players at 100ms ping get the same shot effectiveness as players at 20ms.
 - **Tiered projectile rewind compensation** — full half-RTT rewind below 100ms ping, linear scale-down to 50% by 150ms, hard cliff above. Prevents extreme-ping shooters from getting unfair compensation while keeping mid-ping play fair.
 - **Split prediction system** — visual prediction (0ms) is decoupled from hit validation (~120ms ping-based), so players see enemies in real-time while shots are validated against rewound positions.
 - **Bidirectional time-search** — when primary rewind misses on a client-claimed target, the server searches ±45ms in 15ms steps (rungs ±15 / ±30 / ±45, now uniform across every hitscan weapon) to catch hits inside the network jitter window.
-- **HitScan padding for moving targets** — claimed targets get +45 units of capsule padding at fire time (10 units stationary), compensating for tight UT4 hitboxes vs. visible mesh silhouette.
+- **HitScan padding for moving targets** — claimed targets get +40 units of capsule padding at fire time (`ncp.HitscanPrimaryPadding`; 10 units stationary), compensating for tight UT4 hitboxes vs. visible mesh silhouette.
 - **Unclaimed-hit render check (new in 328)** — the counterweight to all of the above. Rewind and padding are generous by design, and at high ping that generosity could hand a shooter a hit their own client never thought was a hit ("gifted shots"). The server now reconstructs what the shooter actually had *rendered* at fire time and rejects hits the client never claimed. On by default (`ncp.UnclaimedRenderGate`); if honest aim is ever demoted, widen `ncp.UnclaimedRenderSlack` rather than disabling the gate.
 - **Slide posture grace (new in 328)** — a floor slide shrinks the server capsule the same frame it starts, but a remote shooter keeps seeing a standing body for one replication interp plus the animation blend, so shots through the visible torso were server-side air. Validation now accepts the standing envelope for the first `ncp.SlideGraceMs` (250ms) of a slide. Rewind reconstructs *where* a target was, never *what shape* it was — this closes that gap for the one posture change fast enough to matter.
 - **Slide posture history (Hotfix 10)** — the server now records capsule *posture* (slide state + height) beside its position history, so rewound hitscan validation rebuilds the exact capsule at the shot's epoch in **both** directions: a target standing at your shot's time is no longer validated slide-shrunk because they slide *now*, and a proven mid-slide target earns one extra validation rung with **zero** search padding (`ncp.HitscanSlideSearchExtraMs`, ≤15ms, never beyond existing server tolerance). Fail-closed: no provable posture bracket → the established policy applies unchanged.
@@ -79,6 +84,12 @@ scoring rule, the server setup and approval, and the validation limits.
 - **Character Overlay Distance presets** — F5 → Home → Performance: Performance (3000), Balanced (4500), Full (6500, default); lower settings drop distant character overlays sooner in busy scenes.
 
 Community-measured on the same box, 327 → 328 (CapFrameX, 9850X3D): average 646 → 706 (+9%), 1% lows 473 → 535 (+13%), 0.1% lows 400 → 468 (+17%), minimum 108 → 367 — the deep-stutter frame class is effectively gone, and capped runs now pin their limiter. Gains target frame-time *consistency*; exact numbers vary by system and scene.
+
+**329 HUD batch (December 2026):**
+
+- **Link Gun screen** — repaints only when what it shows changes (number, colour or kill image).
+- **ElimPlus HUD and scoreboard images** — each PNG is decoded once and shared between its colour variants.
+- **Rating lookups, ready-up and spectator prompts** — cached keys and text are reused instead of being rebuilt every frame.
 
 ### NetcodePlus Weapons
 
@@ -145,6 +156,12 @@ Both team-elimination modes share the same spawn picker:
 - Capped enemy-distance bonus (5000u) so the score doesn't explode when no enemies have spawned yet (first team in a round).
 
 ### HUD Editor
+
+On Windows game clients, the top right of the NCP scoreboard shows **Ping (ICMP)** to your current game server. One worker starts when the plugin loads and sleeps between IPv4 echoes. While the HUD is active it probes every two seconds, even with the scoreboard closed. The HUD reads the median of up to five successful replies without waiting. Changing connections clears the samples. A pending first reply, a last success over five seconds old, or unavailable ICMP gives **Packet RTT** instead. The worker finishes any pending echo before shutdown, with a requested timeout of one second. Editor and non-Windows clients always use Packet RTT. This readout has no effect on hit registration and needs no extra server port.
+
+Run `NetStats` in the console to see **Packet RTT** above the network panel during play. To keep just the RTT visible, open `nchud` → **Optional Overlays** → **Packet RTT in play**, clear **Hide** and save. The `packet_rtt` layout entry controls the pinned readout.
+
+Packet RTT measures the local connection's average packet acknowledgment time in milliseconds. It updates about once a second and includes game packet scheduling. A dash means the first sample is pending or acknowledgments have gone quiet. While spectating, the reading still belongs to your connection. Offline games and replays hide it. The Ping column, team averages and gameplay prediction continue to use their existing measurements.
 
 NetcodePlus ships an in-game HUD layout editor (`SNCPlusHUDEditor`) with a live-preview JSON layout system that's not present in any official UT release.
 
@@ -224,9 +241,13 @@ cheat-gated.
 | `ncp.CrossModeRetry` | 1 | Re-fire a held primary that landed mid-cycle after a shock ball / mode switch. 0 = legacy drop (kill-switch). |
 | `ncp.ShockDriftCorrect` | 1 | Shock-ball per-tick heading re-assert (the high-FPS drift fix). 0 = stock-like. |
 | `ncp.WarmupSpawns` | 1 | Warmup-only spawn-point learning markers (CTF / iCTF). |
-| `ncp.UnclaimedRenderGate` | 1 | Server-side. Reject hits the shooter's client never claimed (the "gifted shots" fix). Leave on; widen `ncp.UnclaimedRenderSlack` (default 40) instead of disabling. |
+| `ncp.UnclaimedRenderGate` | 1 | Server-side. Reject hits the shooter's client never claimed (the "gifted shots" fix). Leave on; widen `ncp.UnclaimedRenderSlack` (default 20) instead of disabling. |
 | `ncp.SlideGraceMs` | 250 | Server-side. Grace window after a slide starts where validation accepts the standing capsule, covering the replication + anim-blend delay on the shooter's screen. 0 = pre-328 behaviour. |
 | `ncp.HitscanSlideSearchExtraMs` | 15 | Server-side. One extra hitscan time-search rung (ms, clamped 0-15, zero padding) granted only when server posture history proves the target was mid-slide at that epoch. 0 = standard ±45ms search only. |
+| `ncp.FrameShot` | 1 | Server-side. Click-frame shots for the instagib rifle, sniper rifle and Shock primary (December 2026). 0 = every shot is aimed the previous way. |
+| `ncp.FrameShock` | 1 | Server-side. Include regular Shock primary in click-frame shots. 0 = regular Shock primary uses the previous firing. |
+| `ncp.OrderPolicy` | 5 | Server-side. Order check on those weapons' hits against walls and nearer players at the shooter's full round-trip time. 0 = no player-order check. |
+| `ncp.FrameFastMoves` | 1 | Client. Send ground movement about every 8 ms while holding a click-frame weapon at a net rate of 72000 or more. 0 = previous 25 ms batching. |
 | `ncp.ProjectileOriginRewind` | 0 | Server-side, experimental. Spawn projectiles from the shooter's rewound historical position instead of the stock origin. 0 = stock origin (default, recommended). |
 | `ncp.FireProvenance` | 0 | Server-side diagnostics for the Hotfix 12 firing-authority gate: logs the `[NCFireAuth]` decision trail (SYNC / ACCEPT / BLOCK / SHOT / SPAWN / STOP). 0 = off (default); high volume when on. |
 | `ncp.ShotOriginDebug` | 0 | Server. Log precision-shot origins and the stock delayed movement marker with event/route, age, position and fallback details. Logging only, compatible with 328 clients. See [shot-origin diagnostics](SHOT-ORIGIN-DIAGNOSTICS.md). |
@@ -357,6 +378,7 @@ copyright — see [NOTICE](NOTICE). See [CONTRIBUTING.md](CONTRIBUTING.md) to ge
 - Built on top of Epic Games' UT4 codebase
 - Team Glicko-2 rating library by [Tron (tronunator)](https://github.com/tronunator/Glicko2), used with permission
 - Design influenced by UTComp's NewNet projectile sync and lag-comp patterns
+- Click-frame shooting is based on [InstaGibPlus](https://github.com/rxut/InstaGibPlus)'s next-netcode work for UT99
 
 ## Branch policy
 

@@ -55,6 +55,12 @@ namespace UnrealBuildTool.Rules
 			if (Target.Platform == UnrealTargetPlatform.Win32 || Target.Platform == UnrealTargetPlatform.Win64)
 			{
 				PublicAdditionalLibraries.Add("winhttp.lib");
+				// Scoreboard echo runs on one sleeping Windows client worker.
+				if (Target.Type != TargetRules.TargetType.Server && Target.Type != TargetRules.TargetType.Editor)
+				{
+					PublicAdditionalLibraries.Add("iphlpapi.lib");
+					PublicAdditionalLibraries.Add("ws2_32.lib");
+				}
 			}
 		}
 	}

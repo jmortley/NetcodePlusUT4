@@ -171,6 +171,7 @@ void NCFireAnchor::InvalidateWeapon(AUTWeapon* Weapon)
         if (Pair.Value.Weapon.Get() == Weapon) ResetMarker(Pair.Value);
 }
 
+extern bool NCFrameAnchorReference(FVector&,FVector&,FRotator&);
 FNCFireAnchor NCFireAnchor::Resolve(AUTWeapon* Weapon, AUTCharacter* Pawn,
     uint8 FireMode, int32 Event, float MoveTime, const FVector& Origin,
     const FRotator& Aim, float BaseRewind, float RTT, float Cap)
@@ -205,16 +206,19 @@ FNCFireAnchor NCFireAnchor::Resolve(AUTWeapon* Weapon, AUTCharacter* Pawn,
         M->bConsumed = true;
         if (bFinitePayload)
         {
-            I.OriginXY = (Origin - M->Eye).Size2D();
-            I.OriginZ = Origin.Z - M->Eye.Z;
-            I.AimDelta = FMath::Max(FMath::Abs(FMath::FindDeltaAngleDegrees(Aim.Pitch, M->Aim.Pitch)),
-                FMath::Abs(FMath::FindDeltaAngleDegrees(Aim.Yaw, M->Aim.Yaw)));
+            FVector serverEye=M->Eye, payloadEye=Origin;
+            FRotator expected=M->Aim;
+            NCFrameAnchorReference(serverEye,payloadEye,expected);
+            I.OriginXY = (payloadEye - serverEye).Size2D();
+            I.OriginZ = payloadEye.Z - serverEye.Z;
+            I.AimDelta = FMath::Max(FMath::Abs(FMath::FindDeltaAngleDegrees(Aim.Pitch, expected.Pitch)),
+                FMath::Abs(FMath::FindDeltaAngleDegrees(Aim.Yaw, expected.Yaw)));
             // Never send NaN/inf or already-ineligible claims into a physics query.
             if (!NCFireAnchorPolicy::Admit(I))
             {
                 FCollisionQueryParams Params(FName(TEXT("NC329FireOrigin")), true, Pawn);
                 FHitResult Hit;
-                I.Obstructed = Pawn->GetWorld()->LineTraceSingleByChannel(Hit, M->Eye, Origin, ECC_Visibility, Params);
+                I.Obstructed = Pawn->GetWorld()->LineTraceSingleByChannel(Hit, serverEye, payloadEye, ECC_Visibility, Params);
             }
         }
     }
