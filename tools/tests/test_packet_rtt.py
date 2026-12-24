@@ -12,9 +12,7 @@ ADAPTER = r'''
 #include "NCFireAnchorPolicy.h"
 #include <cassert>
 #include <cstdio>
-#include <functional>
 #include <string>
-#include <vector>
 #define TEXT(s) s
 using int32 = int;
 const int INDEX_NONE = -1;
@@ -39,9 +37,6 @@ struct UNetConnection {
     float AvgLag = 9999.f, LastRecvAckTime = 9.9f;
     unsigned IP = 0x7f000001;
     int GetAddrAsInt() { return int(IP); }
-    FString LowLevelGetRemoteAddress(bool port) {
-        assert(!port); return IP == 0x7f000001 ? "127.0.0.1" : "127.0.0.2";
-    }
 };
 struct UNetDriver { UNetConnection* ServerConnection = nullptr; double Time = 10.; };
 struct Demo { bool IsPlaying() { return true; } };
@@ -105,7 +100,6 @@ ICMP_ADAPTER = r'''
 #define UE_SERVER 0
 #define WITH_EDITOR 0
 using uint32 = unsigned;
-using uint64 = unsigned long long;
 double now = 0;
 struct FPlatformTime { static double Seconds() { return now; } };
 template <typename T> struct TWeakObjectPtr {
@@ -114,33 +108,42 @@ template <typename T> struct TWeakObjectPtr {
     bool IsValid() { return p!=nullptr; }
     T* Get() { return p; }
 };
-enum class EIcmpResponseStatus { Success, Timeout };
-struct FIcmpEchoResult {
-    EIcmpResponseStatus Status;
-    FString ReplyFrom;
-    float Time;
-};
-using Reply = std::function<void(FIcmpEchoResult)>;
-std::vector<Reply> pending;
-struct FIcmp {
-    static void IcmpEcho(FString host,float timeout,Reply reply) {
-        assert((host=="127.0.0.1" || host=="127.0.0.2") && timeout==1.f);
-        pending.push_back(reply);
+// A completed reply still owns the worker's only slot until Consume.
+// The Windows worker maps timeouts and malformed replies to INDEX_NONE.
+namespace NCNetworkPingWorker {
+    bool available=true, ready=false;
+    uint32 pendingIP=0;
+    int attempts=0, accepted=0;
+    int32 result=INDEX_NONE;
+    bool Submit(uint32 ip) {
+        ++attempts;
+        assert(ip==0x7f000001u || ip==0x7f000002u);
+        if (!available || pendingIP) return false;
+        pendingIP=ip;
+        ++accepted;
+        return true;
     }
-};
+    void Complete(int32 millis) {
+        assert(pendingIP && !ready);
+        result=millis;
+        ready=true;
+    }
+    bool Consume(int32& millis) {
+        if (!ready) return false;
+        millis=result;
+        ready=false;
+        pendingIP=0;
+        return true;
+    }
+}
 '''
 
 ICMP_CASES = r'''
     // No reply, invalid peer, offline world and stale ACKs leave packet display intact.
-    assert(pending.size()==1);
+    using namespace NCNetworkPingWorker;
+    assert(attempts==1 && accepted==1 && pendingIP==conn.IP);
     hud.bShowHUD=true; owner.bCinematicMode=false;
-    auto success = [&](float value) {
-        pending.back()({EIcmpResponseStatus::Success,"127.0.0.1",value});
-    };
-    auto timeout = [&]() {
-        pending.back()({EIcmpResponseStatus::Timeout,"",-1.f});
-    };
-    success(.020f);
+    Complete(20);
     assert(read(true)=="Ping (ICMP)  20 ms");
     owner.bShowNetInfo=true;
     assert(read(false)=="Packet RTT  20 ms");
@@ -149,43 +152,72 @@ ICMP_CASES = r'''
     assert(read(false)=="Packet RTT  20 ms" && Pos.X==50);
     pin.bHidden=true;
     for(int n=0;n<1000;++n){ now=n*.002; assert(read(false).empty()); }
-    assert(pending.size()==1);
-    now=2; read(false); assert(pending.size()==2);
-    success(.030f); assert(read(true)=="Ping (ICMP)  25 ms");
-    now=4; read(false); success(.800f);
-    assert(read(true)=="Ping (ICMP)  30 ms");
-    now=6; read(false); success(.010f);
-    now=8; read(false); success(.050f);
-    assert(read(true)=="Ping (ICMP)  30 ms");
-    now=10; read(false); success(.060f);
+    assert(attempts==1);
+    now=2; read(false); assert(attempts==2 && accepted==2);
+    Complete(31); assert(read(true)=="Ping (ICMP)  26 ms");
+    now=4; read(false); Complete(800);
+    assert(read(true)=="Ping (ICMP)  31 ms");
+    now=6; read(false); Complete(10); read(false);
+    now=8; read(false); Complete(50);
+    assert(read(true)=="Ping (ICMP)  31 ms");
+    now=10; read(false); Complete(60);
     assert(read(true)=="Ping (ICMP)  50 ms");
-    now=12; read(false); timeout();
-    now=14; read(false); timeout();
+    now=12; read(false); Complete(INDEX_NONE); read(false);
+    now=14; read(false); Complete(INDEX_NONE);
     assert(read(true)=="Ping (ICMP)  50 ms");
     now=15.01; assert(read(true)=="Packet RTT  20 ms");
-    now=16; read(false); success(0.f);
+    now=16; read(false); Complete(0);
     assert(read(true)=="Ping (ICMP)  0 ms");
-    now=18; read(false); auto old=pending.back();
+
+    // A different connection to the same address must not inherit a sample
+    // or accept an old in-flight reply. A busy worker cannot take a second job.
+    now=18; read(false);
+    const int beforeTravel=accepted;
+    const int beforeBusy=attempts;
     next.AvgLag=.064f; next.LastRecvAckTime=13.f;
     hud.World.Driver.ServerConnection=&next;
     assert(read(true)=="Packet RTT  64 ms");
-    old({EIcmpResponseStatus::Success,"127.0.0.1",.008f});
+    assert(pendingIP==conn.IP && accepted==beforeTravel && attempts==beforeBusy+1);
+    Complete(8);
     assert(read(true)=="Packet RTT  64 ms");
-    success(.033f); assert(read(true)=="Ping (ICMP)  33 ms");
+    now=19.99; read(false); assert(attempts==beforeBusy+1);
+    now=20; read(false); assert(accepted==beforeTravel+1 && pendingIP==next.IP);
+    Complete(33); assert(read(true)=="Ping (ICMP)  33 ms");
+
+    // Address change on the same connection while a completed reply is waiting.
+    now=22; read(false); Complete(7);
     next.IP=0x7f000002;
     assert(read(true)=="Packet RTT  64 ms");
-    success(.020f); assert(read(true)=="Packet RTT  64 ms"); // wrong host
-    now=20; read(true);
-    pending.back()({EIcmpResponseStatus::Success,"127.0.0.2",std::numeric_limits<float>::quiet_NaN()});
+    assert(pendingIP==next.IP);
+    Complete(1001); assert(read(true)=="Packet RTT  64 ms");
+    now=24; read(false); assert(pendingIP==next.IP);
+    Complete(-2); assert(read(true)=="Packet RTT  64 ms");
+    now=26; read(false);
+    const int outstanding=accepted;
+    const int beforePause=attempts;
+    now=29; read(true); assert(accepted==outstanding && attempts==beforePause);
+    Complete(7); // Result after a long pause cannot refresh the readout.
     assert(read(true)=="Packet RTT  64 ms");
-    now=22; read(true);
-    const auto issued=pending.size();
-    now=25; read(true); assert(pending.size()==issued); // no duplicate in flight
-    pending.back()({EIcmpResponseStatus::Success,"127.0.0.2",.007f}); // too late
-    assert(read(true)=="Packet RTT  64 ms");
+    assert(pendingIP==next.IP && accepted==outstanding+1);
+
+    const int beforeInvalid=attempts;
     next.IP=0; assert(read(true)=="Packet RTT  64 ms");
+    next.IP=0xe0000001; assert(read(true)=="Packet RTT  64 ms");
     next.IP=0xffffffff; assert(read(true)=="Packet RTT  64 ms");
-    assert(pending.size()==issued+1);
+    assert(attempts==beforeInvalid);
+    Complete(INDEX_NONE);
+
+    // Worker start failure leaves the HUD functional. Failed submissions
+    // must not turn the two-second probe into one attempt per frame.
+    available=false;
+    next.IP=0x7f000002;
+    now=30; assert(read(true)=="Packet RTT  64 ms");
+    assert(attempts==beforeInvalid+1 && !pendingIP);
+    for(int n=1;n<1000;++n){ now=30+n*.002; assert(read(false).empty()); }
+    assert(attempts==beforeInvalid+1);
+    available=true;
+    now=32; read(false); assert(attempts==beforeInvalid+2 && pendingIP==next.IP);
+    Complete(17); assert(read(true)=="Ping (ICMP)  17 ms");
     assert(conn.AvgLag==.020f && next.AvgLag==.064f);
 '''
 

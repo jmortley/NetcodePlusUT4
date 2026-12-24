@@ -55,11 +55,11 @@ namespace UnrealBuildTool.Rules
 			if (Target.Platform == UnrealTargetPlatform.Win32 || Target.Platform == UnrealTargetPlatform.Win64)
 			{
 				PublicAdditionalLibraries.Add("winhttp.lib");
-				// FIcmp owns an asynchronous callback until its ticker fires. Keep it
-				// out of hot-reloadable editor modules and dedicated servers.
+				// Scoreboard echo runs on one sleeping Windows client worker.
 				if (Target.Type != TargetRules.TargetType.Server && Target.Type != TargetRules.TargetType.Editor)
 				{
-					PrivateDependencyModuleNames.Add("Icmp");
+					PublicAdditionalLibraries.Add("iphlpapi.lib");
+					PublicAdditionalLibraries.Add("ws2_32.lib");
 				}
 			}
 		}

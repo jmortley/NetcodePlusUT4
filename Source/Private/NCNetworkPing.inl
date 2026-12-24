@@ -1,5 +1,5 @@
 // Included by NCPlusHUDLayout.cpp on Windows game clients only.
-// FIcmp sends on a worker and delivers the result on the game thread.
+// The HUD owns the peer and sample history. No UObject crosses threads.
 namespace NCNetworkPing
 {
 	struct FProbe
@@ -9,6 +9,7 @@ namespace NCNetworkPing
 		double NextSend = 0.0;
 		double LastSuccess = 0.0;
 		bool bPending = false;
+		double Sent = 0.0;
 		int32 Samples[5] = {};
 		int32 Count = 0;
 		int32 Next = 0;
@@ -44,7 +45,6 @@ namespace NCNetworkPing
 	};
 
 	static FProbe Probe;
-	static uint64 Generation = 0;
 
 	static int32 Poll(UNetConnection* Connection)
 	{
@@ -53,31 +53,27 @@ namespace NCNetworkPing
 		const uint32 IP = static_cast<uint32>(Connection->GetAddrAsInt());
 		if (Probe.Peer.Get() != Connection || Probe.Address != IP)
 		{
-			++Generation;
 			Probe = FProbe();
 			Probe.Peer = Connection;
 			Probe.Address = IP;
 		}
-		if ((IP >> 24) == 0 || (IP >> 24) >= 224) return INDEX_NONE;
-
 		const double Now = FPlatformTime::Seconds();
+		// Drain any in-flight echo from the previous connection, even when
+		// reconnecting to the same IP. Only the submitting probe has bPending.
+		int32 Millis;
+		if (NCNetworkPingWorker::Consume(Millis) && Probe.bPending)
+		{
+			Probe.bPending = false;
+			if (Now - Probe.Sent <= 2.0 && Millis >= 0 && Millis <= 1000)
+				Probe.Add(Millis, Now);
+		}
+		if ((IP >> 24) == 0 || (IP >> 24) >= 224) return INDEX_NONE;
 		if (Probe.Count && Now - Probe.LastSuccess > 5.0) Probe.ForgetSamples();
 		if (!Probe.bPending && Now >= Probe.NextSend)
 		{
-			Probe.bPending = true;
+			Probe.bPending = NCNetworkPingWorker::Submit(IP);
+			Probe.Sent = Now;
 			Probe.NextSend = Now + 2.0;
-			const uint64 Session = Generation;
-			const FString Host = Connection->LowLevelGetRemoteAddress(false);
-			FIcmp::IcmpEcho(Host, 1.f, [Session, Now, Host](FIcmpEchoResult Reply)
-			{
-				if (Generation != Session) return;
-				Probe.bPending = false;
-				const double Received = FPlatformTime::Seconds();
-				if (!Probe.Peer.IsValid() || Received - Now > 2.0 ||
-					Reply.Status != EIcmpResponseStatus::Success || Reply.ReplyFrom != Host ||
-					!FMath::IsFinite(Reply.Time) || Reply.Time < 0.f || Reply.Time > 1.f) return;
-				Probe.Add(FMath::RoundToInt(Reply.Time * 1000.f), Received);
-			});
 		}
 		return Probe.Median;
 	}

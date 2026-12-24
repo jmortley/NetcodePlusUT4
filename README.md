@@ -146,7 +146,7 @@ Both team-elimination modes share the same spawn picker:
 
 ### HUD Editor
 
-On Windows game clients, the top right of the NCP scoreboard shows **Ping (ICMP)** to your current game server. While the HUD is active, the client sends an asynchronous IPv4 echo every two seconds and shows the median of up to five successful replies. No extra server port is needed. If the first reply is pending, the last success is over five seconds old, or ICMP is unavailable, the label switches to **Packet RTT**. Editor and non-Windows clients always use Packet RTT.
+On Windows game clients, the top right of the NCP scoreboard shows **Ping (ICMP)** to your current game server. One worker starts when the plugin loads and sleeps between IPv4 echoes. While the HUD is active it probes every two seconds, even with the scoreboard closed. The HUD reads the median of up to five successful replies without waiting. Changing connections clears the samples. A pending first reply, a last success over five seconds old, or unavailable ICMP gives **Packet RTT** instead. The worker finishes any pending echo before shutdown, with a requested timeout of one second. Editor and non-Windows clients always use Packet RTT. This readout has no effect on hit registration and needs no extra server port.
 
 Run `NetStats` in the console to see **Packet RTT** above the network panel during play. To keep just the RTT visible, open `nchud` → **Optional Overlays** → **Packet RTT in play**, clear **Hide** and save. The `packet_rtt` layout entry controls the pinned readout.
 

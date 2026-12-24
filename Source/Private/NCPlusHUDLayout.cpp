@@ -37,7 +37,7 @@
 #include "Engine/World.h"
 #include "Engine/DemoNetDriver.h"
 #if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
-#include "Icmp.h"
+#include "NCNetworkPingWorker.h"
 #include "NCNetworkPing.inl"
 #endif
 #include "HAL/FileManager.h"
