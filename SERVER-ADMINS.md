@@ -14,7 +14,7 @@ Games.
 > <https://downloads.ut4ever.box.ca/server/HubGuide.pdf> — then come back here. Quick prerequisites
 > checklist in §1.0.
 
-> Engine target: UT4 **4.15** (CL‑3525360). Current plugin build: **329**.
+> Engine target: UT4 **4.15** (CL‑3525360). Current plugin build: **329** (latest update December 23, 2026, see §1.4).
 > Repos: [`jmortley/NetcodePlusUT4`](https://github.com/jmortley/NetcodePlusUT4) ·
 > [`jmortley/StatSQL`](https://github.com/jmortley/StatSQL) · ServerShield (private — see §10).
 
@@ -186,6 +186,32 @@ What that means for a hub:
 
 > `[NetcodePlus] VersionReportTimeoutSec` (Mod.ini) no longer does anything and can be removed.
 
+### 1.4 The December 2026 build: click-frame firing
+
+The build published on December 23, 2026 is still **329** and installs the same way. It changes how
+three weapons fire: the **instagib rifle**, the **sniper rifle** and **Shock primary**.
+
+- **What it does.** An updated client sends the view its screen showed on the frame the player pressed
+  fire. The server uses that view only after its own checks pass, and it keeps final authority over
+  every hit. A new order check also refuses a hit when a wall or a nearer player was in the way.
+- **Both ends must be updated.** The new firing is active only for an updated player on an updated
+  server. In every other combination shots are aimed the previous way, so nothing breaks while a hub or
+  a player is behind. An updated server still applies the order check to instagib and sniper shots from
+  older clients.
+- **Nothing to configure.** The switches default to on (§6.1). Keep the client net rate at **72000 or
+  higher** (§3.3): below that, updated clients do not send the faster ground movement updates.
+- **Traffic.** While a player holds one of these weapons and runs on the ground, their client sends
+  movement about every 8 ms instead of every 25 ms. In a ten-player test this raised what the server
+  sends by about 6 kB/s per player and what it receives by about 2 kB/s per player. Packet counts did
+  not change, server CPU showed no measurable change, and the busiest player stayed under a third of
+  the 72000 rate.
+- **High ping.** The measured gain is for players up to about 80 ms. Around 120 ms shots registered
+  about as often as before.
+- **If something goes wrong.** Set `ncp.FrameShock=0` to return regular Shock primary to the previous
+  firing, or `ncp.FrameShot=0` with `ncp.OrderPolicy=0` to return all three weapons (§6.1, §8). Neither
+  needs a client update.
+- **Scoreboard ping.** Updated clients also show a second ping figure on the scoreboard (§6.4).
+
 ---
 
 ## 2. The content paks (what clients need)
@@ -316,6 +342,8 @@ Whether you keep it depends on the gamemode:
   NetSpeed=72000
   ```
   All of the NetcodePlus gamemode paks read that one `[ElimPlus]` section.
+  Keep it at **72000 or higher**: updated clients only send the faster ground movement updates used
+  by click-frame firing (§1.4) when their net rate is at least 72000.
 
 - **Stock / standard gamemodes you've added `NCWepMut` to** (stock CTF, TDM, DM, Duel, …): the gamemode
   is stock, so `SetNetSpeed` **still works** — keep using it for the net rate. `[ElimPlus] NetSpeed` does
@@ -586,6 +614,11 @@ cvars.** Most are live‑toggleable; none are cheat‑gated.
 | `ncp.RenderCreditSlack` | `0` | Extra radius (uu) around the render-authoritative capsule. Keep at `0` unless evidence shows the server-side render estimate needs spatial tolerance. |
 | `ncp.SlideGraceMs` | `250` | **New in 328.** Window after a floor slide starts during which validation accepts the standing capsule. A slide shrinks the server capsule instantly, but the shooter still sees a standing body for one replication interp plus the anim blend — without this, shots through the visible torso were server-side air. `0` = off (pre-328 behaviour). |
 | `ncp.HitscanSlideSearchExtraMs` | `15` | **Hotfix 10.** One additional claimed-target time-search rung (ms, clamped 0–15) beyond the standard ±45, granted **only** when server-recorded posture history proves the target was mid-slide at that exact epoch. The extra rung uses the physical slide capsule with **zero** search padding, requires ACK-derived timing and continuous non-teleport history, and never exceeds the tolerance the server already grants a fire RPC. `0` = standard search only. Hitscan validation now also reconstructs slide/stand posture from history at every rung — a target standing at the shot's epoch is validated standing even if they're sliding now, and vice versa. |
+| `ncp.FrameShot` | `1` | **December 2026.** Click-frame shots for the instagib rifle, sniper rifle and Shock primary. The server grants the capability per weapon. An updated client then sends the view from the frame the player pressed fire as a second, non-firing copy of the normal fire request, and the server applies it only after its own checks: it must pair with that request, match the server's movement history for that frame, and have a clear line from the server-side eye. Anything else takes the normal path. Needs `ncp.FireAnchorMode=1`. `0` = no grants: every shot is aimed the previous way. |
+| `ncp.FrameShock` | `1` | **December 2026.** Extends click-frame shots to **regular Shock primary** (ElimPlus, Wipeout and other weapon modes). Combos and buffered clicks keep their original handling. `0` returns regular Shock primary to the previous firing; the instagib rifle and sniper are unaffected. The first switch to try for a Shock-only report. |
+| `ncp.OrderPolicy` | `5` | **December 2026.** Server order check for instagib rifle and sniper shots, and for Shock primary shots that used the click frame. Before a hit is awarded the server re-checks it at the shooter's full round-trip time against solid world and nearer players, using each player's recorded movement and slide posture, and for a claimed body shot it requires the body to be within 25 uu of the ray. A hit that fails is refused. For the sniper, a sliding player's head nearer along the ray takes or blocks the shot. `0` = no player-order check. `2`, `3` and `4` are intermediate modes kept for testing. |
+| `ncp.FireAnchorMode` | `1` | Movement/fire association for precision hitscan, introduced with 329. `1` = shadow (default): measured, not enforced. Click-frame shots need `1`, so leave it. `0` = off. `2` = experimental bounded movement/fire skew compensation. |
+| `ncp.ShotAgreement` | `1` | Diagnostic. `1` logs a cumulative summary line every 64 hitscan resolutions and at world cleanup. `2` also logs every resolution, including the click-frame offer and order-check lines (`[NCFour]`, `[NCOrder]`); high volume, for a short capture only. `0` = off. |
 | `ncp.ProjectileOriginRewind` | `0` | **Hotfix 11.** Experimental server-side shooter-origin rewind for projectile spawns: `1` = spawn from the shooter's rewound historical position, `0` = stock origin (default). A fire-mode sentinel bug had kept this path dormant since it was written; Hotfix 11 fixed the sentinel and gated the rewind behind this cvar so shipped projectile origins are unchanged. **Leave at `0`**: the client move is replicated before the fire input is applied, so the rewind moves the origin *behind* the shooter by speed × RTT/2 and the fake/authoritative divergence grows with ping. Dogfood only. |
 | `ncp.FireProvenance` | `0` | **Hotfix 12.** Firing-authority diagnostics. On a dedicated server a NetcodePlus firing state can now only be entered by an accepted, numbered client request (the stock 0.2 s held-button sync is filtered for those modes, Start and Stop). `1` logs the full `[NCFireAuth]` trail — SYNC / ACCEPT / RESERVATION_BUSY / BLOCK_ENTRY / BLOCK_SHOT / SHOT / SPAWN / STOP / CANCEL — at Warning level. Turn on for one session when investigating "my shot didn't fire" reports; **high volume on a populated server**. `0` = off (default). |
 | `ncp.HitAttribDebug` | `0` | Per‑shot hit‑attribution telemetry (`[HitAttrib]` log lines). Diagnostic only — **high volume on a populated server**, leave `0` unless investigating a specific report. |
@@ -629,6 +662,7 @@ These are set by players, not the server, but admins should know them for troubl
 | `ncp.GhostFix` | `0` | **Leave at 0 — do not enable.** Parked held‑fire‑across‑switch experiment; the current version breaks consecutive held weapon switches. A pawn‑level v2 is pending. |
 | `ncp.FireDebug` | `0` | Client fire‑input diagnostics: `1` logs every StartFire / StopFire / retry decision (traces the held‑M1 beam stall). Pure logging, no behaviour change. |
 | `ncp.ShockInputTrace` | `0` | Opt-in **client-only** shock-primary/instagib-rifle input-chain trace for players whose unmodified LMB mapping is `StartFire`. `1` retains 128 compact records and logs only a gap in the Windows LMB → UE PlayerInput → controller action/deferred queue → weapon StartFire → FireShot chain; `2` also logs every stage and is for short repro captures only. A `playerinput-no-action-or-mapping` row can mean either routing loss or a remapped/modifier-bound fire key. It observes without consuming input, records no movement coordinates, changes no firing state/RPC/version, and performs no collection on dedicated servers. Set back to `0` after capture. |
+| `ncp.FrameFastMoves` | `1` | **December 2026.** Client only; a hub cannot set it. While the player holds a weapon the server has granted click-frame shots for, runs on the ground and has a net rate of 72000 or more, queued movement is sent about every 8 ms instead of every 25 ms, so the server's position history for that player is fresh. With every player doing this in a ten-player test, each player's traffic rose by about 2 kB/s up and 6 kB/s down. `0` = previous batching. |
 | `ncp.ShockConverge` | `1` | Client fake→real shock‑ball convergence interp (the ~700 ms, 60 uu‑capped pull of the rendered fake toward the real). `0` = fake renders its own predicted path. |
 | `ncp.ShockHandoff` | `1` | Client stuck‑ball handoff: when the real ball stops, destroy the fake and reveal the real so the shooter sees the stop. `0` = no reveal. |
 | `ncp.WarmupSpawns` | `1` | Warmup‑only spawn‑point markers (team‑colored, facing tick + distance) in CTF / iCTF, as a learning aid. `0` = off. |
@@ -651,6 +685,22 @@ gameplay, hit registration or anything server‑side, and in both cases:
 
 If a player reports either, the answer is the same one line: **press `~`**. Worth pinning in your
 hub's Discord/rules channel — it's the single most common "the game is broken" ticket that isn't.
+
+### 6.4 Scoreboard ping readouts: Ping (ICMP) and Packet RTT
+
+Updated clients show a second ping figure at the top right of the NetcodePlus scoreboard. Nothing is
+configured on the server and no port is opened.
+
+- **Ping (ICMP)** (Windows clients): the client pings the game server's IP address about every two
+  seconds and shows the median of up to five replies. This is close to what `ping` shows in a command
+  prompt. Expect one small echo request from each player every two seconds.
+- **Packet RTT**: the round trip of the player's own game packets. The scoreboard shows this when the
+  server does not answer pings, and `NetStats` always shows it.
+- The scoreboard's existing **Ping** column and team averages are unchanged, and none of these readouts
+  affects hit registration.
+
+If players on your hub only ever see Packet RTT, your host or firewall is dropping ICMP echo requests.
+Allow them to the server if you want players to see Ping (ICMP).
 
 ---
 
@@ -710,6 +760,17 @@ DefaultFactoryName=HttpNetworkReplayStreaming
   set in the paks (§3.3). Keep them ≥ the value you set in the mode sections (72000 is standard).
 - The end‑of‑match cap replay (`ncp.CTFReplay*`) records to a **replay server**; without
   `[HttpNetworkReplayStreaming]` configured, the replay can't play.
+
+**Pinning a NetcodePlus cvar at startup.** Add it to `Engine.ini` under `[SystemSettings]`:
+
+```ini
+[SystemSettings]
+ncp.FrameShock=0        ; example: regular Shock primary back on the previous firing (§6.1)
+```
+
+A cvar set over rcon applies to new shots at once but is lost on restart. After changing a click-frame
+switch (`ncp.FrameShot`, `ncp.FrameShock`), restart the instance or change map: a client keeps the
+capability it was granted until its weapons are created again.
 
 **`Game.ini`:** holds the pak `RedirectReferences` (§2.1), your `NoSpawnProtectionMutator` / gamemode
 cache config, and the hub‑wide mutator list below.
@@ -939,6 +1000,9 @@ The plugin's signed manifest lists the current build's URL + SHA‑256. These sc
 download, back up the old plugin **outside `Plugins/`**, and extract the new one. They only touch the **NetcodePlus plugin** —
 update StatSQL/ServerShield from their release (§10) when a matched pair is published.
 
+The December 2026 firing change (§1.4) has a server half and a client half. A hub that has not run the
+update keeps the previous firing for everyone on it, updated or not.
+
 **Ready‑to‑run copies live in [`tools/`](tools/):** [`tools/update-hub.sh`](tools/update-hub.sh) (Linux)
 and [`tools/update-hub.ps1`](tools/update-hub.ps1) (Windows) — identical to the listings below.
 
@@ -1154,6 +1218,7 @@ admins understand what's player‑side vs server‑side. None of these are serve
 - [ ] `[UTPUGS_STATS] Key=` set for ut4stats uploads — §9
 - [ ] StatSQL **and** ServerShield binaries both deployed (codependent) — §10.1
 - [ ] Net rate: `[ElimPlus] NetSpeed` for the NetcodePlus gamemodes, keep `SetNetSpeed` on stock+`NCWepMut`; `Engine.ini` ceilings ≥ that — §3.3, §8
+- [ ] Hub updated to the December 2026 build and restarted; client net rate 72000 or higher — §1.4, §3.3
 - [ ] Replay server configured if you want end‑of‑match cap replays — §8
 ```
 

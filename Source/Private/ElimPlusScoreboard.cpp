@@ -21,13 +21,7 @@
 #include "Engine/Font.h"
 #include "ElimPlusStatsReplicator.h"
 #include "EngineUtils.h"
-#if !UE_SERVER
-#include "Interfaces/IImageWrapper.h"
-#include "Interfaces/IImageWrapperModule.h"
-#endif
-#include "Misc/FileHelper.h"
-#include "Misc/Paths.h"
-#include "Modules/ModuleManager.h"
+#include "NCAbsoluteElimImage.h"
 
 namespace
 {
@@ -92,91 +86,22 @@ namespace
 
 	FAbsoluteElimScoreboardTextures GAbsoluteElimScoreboardTextures;
 
-	UTexture2D* LoadAbsoluteElimScoreboardTexture(const TCHAR* RelativePath,
-		float Saturation = 1.f, float Multiply = 1.f)
-	{
-#if !UE_SERVER
-		const FString FilePath = FPaths::Combine(
-			*FNCPlusHUDLayout::PluginResourcesDir(),
-			TEXT("AbsoluteElimHUD"),
-			RelativePath);
-		TArray<uint8> CompressedData;
-		if (!FFileHelper::LoadFileToArray(CompressedData, *FilePath)
-			|| CompressedData.Num() == 0)
-		{
-			UE_LOG(LogTemp, Warning, TEXT("[AbsoluteElimScoreboard] Missing resource: %s"), *FilePath);
-			return nullptr;
-		}
-
-		IImageWrapperModule& ImageWrapperModule =
-			FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
-		IImageWrapperPtr ImageWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::PNG);
-		const TArray<uint8>* RawData = nullptr;
-		if (!ImageWrapper.IsValid()
-			|| !ImageWrapper->SetCompressed(CompressedData.GetData(), CompressedData.Num())
-			|| !ImageWrapper->GetRaw(ERGBFormat::BGRA, 8, RawData)
-			|| !RawData)
-		{
-			UE_LOG(LogTemp, Warning, TEXT("[AbsoluteElimScoreboard] Could not decode: %s"), *FilePath);
-			return nullptr;
-		}
-
-		const int32 Width = ImageWrapper->GetWidth();
-		const int32 Height = ImageWrapper->GetHeight();
-		if (Width <= 0 || Height <= 0 || RawData->Num() != Width * Height * 4)
-		{
-			return nullptr;
-		}
-
-		TArray<uint8> Pixels = *RawData;
-		if (!FMath::IsNearlyEqual(Saturation, 1.f) || !FMath::IsNearlyEqual(Multiply, 1.f))
-		{
-			for (int32 Pixel = 0; Pixel < Pixels.Num(); Pixel += 4)
-			{
-				const float B = float(Pixels[Pixel]);
-				const float G = float(Pixels[Pixel + 1]);
-				const float R = float(Pixels[Pixel + 2]);
-				const float Luma = 0.0722f * B + 0.7152f * G + 0.2126f * R;
-				Pixels[Pixel] = uint8(FMath::Clamp(FMath::RoundToInt((Luma + (B - Luma) * Saturation) * Multiply), 0, 255));
-				Pixels[Pixel + 1] = uint8(FMath::Clamp(FMath::RoundToInt((Luma + (G - Luma) * Saturation) * Multiply), 0, 255));
-				Pixels[Pixel + 2] = uint8(FMath::Clamp(FMath::RoundToInt((Luma + (R - Luma) * Saturation) * Multiply), 0, 255));
-			}
-		}
-
-		UTexture2D* Texture = UTexture2D::CreateTransient(Width, Height, PF_B8G8R8A8);
-		if (!Texture || !Texture->PlatformData || Texture->PlatformData->Mips.Num() == 0)
-		{
-			return nullptr;
-		}
-		Texture->SRGB = true;
-		Texture->NeverStream = true;
-		FTexture2DMipMap& Mip = Texture->PlatformData->Mips[0];
-		void* TextureData = Mip.BulkData.Lock(LOCK_READ_WRITE);
-		FMemory::Memcpy(TextureData, Pixels.GetData(), Pixels.Num());
-		Mip.BulkData.Unlock();
-		Texture->UpdateResource();
-		Texture->AddToRoot();
-		return Texture;
-#else
-		return nullptr;
-#endif
-	}
-
 	bool EnsureAbsoluteElimScoreboardTextures()
 	{
 		FAbsoluteElimScoreboardTextures& T = GAbsoluteElimScoreboardTextures;
 		if (!T.bTriedLoad)
 		{
 			T.bTriedLoad = true;
-			T.Banner[0] = LoadAbsoluteElimScoreboardTexture(TEXT("LeftTeamBannerRed.png"));
-			T.Banner[1] = LoadAbsoluteElimScoreboardTexture(TEXT("RightTeamBannerBlue.png"));
-			T.Row[0][int32(EAbsoluteElimRowStyle::Normal)] = LoadAbsoluteElimScoreboardTexture(TEXT("RowLeftSideRed.png"));
-			T.Row[1][int32(EAbsoluteElimRowStyle::Normal)] = LoadAbsoluteElimScoreboardTexture(TEXT("RowRightSideBlue.png"));
-			T.Row[0][int32(EAbsoluteElimRowStyle::Dead)] = LoadAbsoluteElimScoreboardTexture(TEXT("RowLeftSideRed.png"), 0.8f, 0.5f);
-			T.Row[1][int32(EAbsoluteElimRowStyle::Dead)] = LoadAbsoluteElimScoreboardTexture(TEXT("RowRightSideBlue.png"), 0.8f, 0.5f);
-			T.Row[0][int32(EAbsoluteElimRowStyle::Totals)] = LoadAbsoluteElimScoreboardTexture(TEXT("RowLeftSideRed.png"), 0.12f, 0.65f);
-			T.Row[1][int32(EAbsoluteElimRowStyle::Totals)] = LoadAbsoluteElimScoreboardTexture(TEXT("RowRightSideBlue.png"), 0.12f, 0.65f);
-			T.Categories = LoadAbsoluteElimScoreboardTexture(TEXT("CategoriesRight.png"));
+			T.Banner[0] = FNCAbsoluteElimImage(TEXT("LeftTeamBannerRed.png"), true).CreateTexture();
+			T.Banner[1] = FNCAbsoluteElimImage(TEXT("RightTeamBannerBlue.png"), true).CreateTexture();
+			for (int32 Team = 0; Team < 2; ++Team)
+			{
+				const FNCAbsoluteElimImage Row(Team == 0 ? TEXT("RowLeftSideRed.png") : TEXT("RowRightSideBlue.png"), true);
+				T.Row[Team][int32(EAbsoluteElimRowStyle::Normal)] = Row.CreateTexture();
+				T.Row[Team][int32(EAbsoluteElimRowStyle::Dead)] = Row.CreateTexture(FNCAbsoluteElimImage::EVariant::Dead);
+				T.Row[Team][int32(EAbsoluteElimRowStyle::Totals)] = Row.CreateTexture(FNCAbsoluteElimImage::EVariant::Totals);
+			}
+			T.Categories = FNCAbsoluteElimImage(TEXT("CategoriesRight.png"), true).CreateTexture();
 #if !UE_SERVER
 			// This is a stock UT font used by the original scoreboard. Older cooks
 			// may omit it, so it is optional and HugeFont remains the fallback.
@@ -501,6 +426,7 @@ void UElimPlusScoreboard::ResetCachedRoster()
 {
 	CachedRoster.Reset();
 	RosterScratch.Reset();
+	RosterStatsKeys.Reset();
 	CachedTeamRosterIndices[0].Reset();
 	CachedTeamRosterIndices[1].Reset();
 	CachedRosterIndexByPlayer.Reset();
@@ -547,12 +473,17 @@ void UElimPlusScoreboard::UpdateCachedRoster(AElimPlusStatsReplicator* StatsRepl
 		Snapshot.KillsAndAssists = PlayerState->Kills + PlayerState->KillAssists;
 		Snapshot.Score = PlayerState->Score;
 
-		const FString PlayerId = PlayerState->UniqueId.IsValid()
-			? PlayerState->UniqueId.ToString()
-			: FString::Printf(TEXT("BOT:%s"), *PlayerState->PlayerName);
-		const FElimPlusStatsEntry* Entry = StatsReplicator
-			? StatsReplicator->FindEntry(PlayerId)
-			: nullptr;
+		const FElimPlusStatsEntry* Entry = nullptr;
+		if (StatsReplicator)
+		{
+			const int32 Slot = RosterScratch.Num();
+			if (Slot == RosterStatsKeys.Num())
+			{
+				RosterStatsKeys.AddDefaulted();
+			}
+			const FString& Key = RosterStatsKeys[Slot].Resolve(PlayerState->UniqueId, PlayerState->PlayerName);
+			Entry = StatsReplicator->FindEntry(Key);
+		}
 		Snapshot.DamageDone = Entry ? Entry->DamageDone : int32(PlayerState->DamageDone);
 		if (Entry)
 		{
@@ -564,6 +495,8 @@ void UElimPlusScoreboard::UpdateCachedRoster(AElimPlusStatsReplicator* StatsRepl
 		}
 		RosterScratch.Add(MoveTemp(Snapshot));
 	}
+
+	RosterStatsKeys.SetNum(StatsReplicator ? RosterScratch.Num() : 0, false);
 
 	bool bSortStateChanged = CachedRoster.Num() != RosterScratch.Num();
 	bool bAnyDataChanged = bSortStateChanged;

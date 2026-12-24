@@ -195,8 +195,10 @@ void ANCPlusXTDMHUD::DrawHUD()
 	if (!Canvas || !SmallFont || !bShowUTHUD || !UTPlayerOwner
 		|| (!bShowHUD && UTPlayerOwner->bCinematicMode)) return;
 	AUTGameState* GS = GetWorld()->GetGameState<AUTGameState>();
-	if (GS && !ScoreboardIsUp()) { DrawScoreStrip(GS); DrawTeammates(GS); }
+	const bool bScoreboardIsUp = ScoreboardIsUp();
+	if (GS && !bScoreboardIsUp) { DrawScoreStrip(GS); DrawTeammates(GS); }
 	NCPlusHUDDrawCall::DrawServerInfo(this, Canvas);
+	NCPlusHUDDrawCall::DrawPacketRTT(this, Canvas, bScoreboardIsUp);
 	NCPlusHUDDrawCall::ServicePostMatchScreenshot(this, PostMatchScreenshotStable, bPostMatchScreenshotTaken);
 	NCPlusHUDDrawCall::DrawDamageFlash(this, Canvas);
 }

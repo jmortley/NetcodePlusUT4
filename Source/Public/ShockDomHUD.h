@@ -18,4 +18,8 @@ protected:
 	void DrawControlPointIndicators(const TArray<AShockDomControlPoint*>& Points);
 	void DrawControlPointWorldMarkers(const TArray<AShockDomControlPoint*>& Points);
 	void DrawWorldMarker(const FVector& WorldLoc, const FString& Label, const FLinearColor& Color, float RenderScale);
+
+private:
+	// Retain capacity across draws, never the raw point references.
+	TArray<AShockDomControlPoint*> PointDrawScratch;
 };

@@ -173,6 +173,7 @@ namespace NCDragRects
 	{
 		if (Alias == TEXT("xtdm_scorebar")) return { FVector2D(466.f, 125.f), FVector2D(-233.f, 0.f) };
 		if (Alias == TEXT("xtdm_teammates")) return { FVector2D(292.f, 153.f), FVector2D::ZeroVector };
+		if (Alias == TEXT("packet_rtt")) return { FVector2D(190.f, 26.f), FVector2D::ZeroVector };
 		// Portrait strips: each portrait pip is ~96 design px wide × ~134 tall;
 		// 5 pips per team. ResolvedPos is the strip's start anchor. The
 		// viewer-relative team/enemy slots share the exact geometry.
@@ -262,7 +263,8 @@ void SNCPlusHUDDragOverlay::RefreshCachedElements() const
 						const bool bXTDM = HUD->IsA(ANCPlusXTDMHUD::StaticClass());
 						const bool bXTDMElement = Alias == TEXT("xtdm_scorebar") || Alias == TEXT("xtdm_teammates");
 						if (bXTDMElement && !bXTDM) continue;
-						if (bXTDM && !bXTDMElement && Alias != TEXT("server_info") && Alias != TEXT("damage_flash")) continue;
+						if (bXTDM && !bXTDMElement && Alias != TEXT("server_info") && Alias != TEXT("damage_flash") && Alias != TEXT("packet_rtt")) continue;
+						if (Alias == TEXT("packet_rtt") && !FNCPlusHUDLayout::GetLive().Find(Alias)) continue;
 						if (NCPlusHUDDrawCall::IsHidden(Alias)) continue;
 						const bool bPortraitAlias = Alias == TEXT("portrait_red")
 							|| Alias == TEXT("portrait_blue") || Alias == TEXT("portrait_team")

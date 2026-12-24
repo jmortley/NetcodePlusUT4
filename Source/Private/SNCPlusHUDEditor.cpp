@@ -71,7 +71,7 @@ namespace NCHUDEdit
 			return TEXT("CTF");
 		}
 		if (Alias == TEXT("speedometer") || Alias == TEXT("minimap")
-			|| Alias == TEXT("damage_flash") || Alias == TEXT("server_info")
+			|| Alias == TEXT("damage_flash") || Alias == TEXT("server_info") || Alias == TEXT("packet_rtt")
 			|| Alias == TEXT("powerups"))   // held-pickup status (DrawHeldPowerups) — a repositionable C++ draw element
 		{
 			return TEXT("Optional Overlays");
@@ -229,10 +229,10 @@ void SNCPlusHUDEditor::Construct(const FArguments& InArgs)
 		{
 			Row.Colors.Add({ TEXT("color_text"), FText::FromString(TEXT("Tint")), FLinearColor(1.f, 0.f, 0.f, 1.f) });
 		}
-		// Server name plate: text element, so a font dropdown + size slider + color.
+		// Server name and packet RTT are both optional text overlays.
 		// Default OFF; same convention as the CTF Grab Flash row (Hide reads
 		// CHECKED when no entry exists).
-		if (Alias == TEXT("server_info"))
+		if (Alias == TEXT("server_info") || Alias == TEXT("packet_rtt"))
 		{
 			Row.bHasFontPicker = true;
 			Row.bHasFontScale  = true;
@@ -870,14 +870,14 @@ void SNCPlusHUDEditor::OnOffsetYCommitted(float NewVal, ETextCommit::Type, FName
 ECheckBoxState SNCPlusHUDEditor::GetHiddenState(FName Alias) const
 {
 	const FNCPlusHUDElement* E = FNCPlusHUDLayout::GetLive().Find(Alias);
-	// crosshair_flag_grab, damage_flash, server_info are default-OFF features:
+	// These overlays are off by default during ordinary play.
 	// with no layout entry the draw is suppressed, so the Hide box must read
 	// CHECKED until the user opts in. Unchecking Hide writes a visible entry, at
 	// which point the draw fires (the only state where it shows is entry-present
 	// + not-hidden).
 	if (Alias == TEXT("crosshair_flag_grab")
 		|| Alias == TEXT("damage_flash")
-		|| Alias == TEXT("server_info"))
+		|| Alias == TEXT("server_info") || Alias == TEXT("packet_rtt"))
 	{
 		return (!E || E->bHidden) ? ECheckBoxState::Checked : ECheckBoxState::Unchecked;
 	}

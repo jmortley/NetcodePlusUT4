@@ -17,5 +17,6 @@ class NETCODEPLUS_API UNCPlusHUDWidget_Spectator : public UUTHUDWidget_Spectator
 	GENERATED_UCLASS_BODY()
 
 public:
+	virtual bool ShouldDraw_Implementation(bool bShowScores) override;
 	virtual FText GetSpectatorMessageText(FText& ShortMessage) override;
 };

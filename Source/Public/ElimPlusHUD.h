@@ -8,6 +8,7 @@
 #include "NetcodePlus.h"
 #include "UnrealTournament.h"
 #include "UTHUD.h"
+#include "ElimPlusStatsKey.h"
 #include "ElimPlusHUD.generated.h"
 
 class AElimPlusStatsReplicator;
@@ -194,10 +195,7 @@ private:
 	 *  NCPlusHUDDrawCall::ResolveFittedName.) */
 	struct FElimPipCache
 	{
-		FString UidStr;
-		FString UidSourceName;
-		bool    bUidValid = false;
-		bool    bUidFromOnlineId = false;
+		FElimPlusStatsKey StatsKey;
 
 		int32 EloKeyElo   = MIN_int32;
 		int32 EloKeyDelta = MIN_int32;

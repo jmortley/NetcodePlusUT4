@@ -54,6 +54,15 @@
 
 
 DEFINE_LOG_CATEGORY_STATIC(LogUTWeaponFix, Log, All);
+#include "NCShotTelemetry.inl"
+static bool NCShouldCapture(AUTWeaponFix*, AUTCharacter*);
+#include "NCFrameView.inl"
+#include "NCFrameShot.inl"
+#include "NCFrameHistory.inl"
+static bool NCShouldCapture(AUTWeaponFix* Weapon, AUTCharacter* Shooter)
+{
+    return NCFrameShot::Enabled() && IsDrawnViewRifle(Weapon,0) && NCFrameShot::PeerFor(Weapon,Shooter);
+}
 
 
 static TAutoConsoleVariable<int32> CVarProjectileTickRate(
@@ -177,6 +186,7 @@ struct FDeferredEquipFireContext
 	TWeakObjectPtr<AUTCharacter> ClientHitChar;
 	FVector ClientHeadOffset = FVector::ZeroVector;
     FNCFireAnchor Anchor;
+    NCFrameShot::FDecision Frame;
     const TCHAR* Source = TEXT("FixedInitial");
     // Preserve the accepted RPC route even when Source becomes DeferredEquip
     // or DeferredStateTail. Diagnostic metadata only; not a client timestamp.
@@ -872,6 +882,9 @@ static FUnclaimedRenderSample EvaluateUnclaimedRenderSample(
     return Result;
 }
 
+#include "NCOrder.inl"
+#include "NCUpgrade.inl"
+
 static bool ShotIntersectsRenderedCapsule(
     AUTCharacter* Target,
     const FVector& StartLocation,
@@ -899,14 +912,17 @@ static bool ShotIntersectsRenderedCapsule(
         ActorLocation + Target->GetActorQuat().RotateVector(Target->GetBaseTranslationOffset());
     OutVisualOffset = Target->GetMesh()->GetComponentLocation() - ExpectedMeshLocation;
     FVector VisualTargetLocation = ActorLocation + OutVisualOffset;
+    float ViewRadius = 0.f, ViewHeight = 0.f;
+    const bool bFrameBody = NCFrameShot::ApplyBody(Target,VisualTargetLocation,ViewRadius,ViewHeight);
+    if (bFrameBody) OutVisualOffset = VisualTargetLocation - ActorLocation;
 
-    float CollisionHeight = Target->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+    float CollisionHeight = bFrameBody ? ViewHeight : Target->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
     if (Target->UTCharacterMovement && Target->UTCharacterMovement->bIsFloorSliding)
     {
         VisualTargetLocation.Z = VisualTargetLocation.Z - CollisionHeight + Target->SlideTargetHeight;
         CollisionHeight = Target->SlideTargetHeight;
     }
-    const float CollisionRadius = Target->GetCapsuleComponent()->GetScaledCapsuleRadius();
+    const float CollisionRadius = bFrameBody ? ViewRadius : Target->GetCapsuleComponent()->GetScaledCapsuleRadius();
 
     FVector ClosestPoint = FVector::ZeroVector;
     FVector ClosestCapsulePoint = VisualTargetLocation;
@@ -927,7 +943,7 @@ static bool ShotIntersectsRenderedCapsule(
         TraceRadius;
     const float Distance = FVector::Dist(ClosestPoint, ClosestCapsulePoint);
     OutMissBy = Distance - BaseRadius;
-    const float Tolerance = FMath::Max(0.0f, CVarVisualHitscanClaimTolerance.GetValueOnGameThread());
+    const float Tolerance = bFrameBody ? 0.f : FMath::Max(0.0f, CVarVisualHitscanClaimTolerance.GetValueOnGameThread());
     return Distance <= BaseRadius + Tolerance;
 }
 
@@ -1907,6 +1923,8 @@ void AUTWeaponFix::PostInitProperties()
 void AUTWeaponFix::BeginPlay()
 {
     Super::BeginPlay();
+    if (GetNetMode()==NM_Client && NCFrameShot::Enabled() && IsDrawnViewRifle(this,0))
+        NCFrameView::Start();
 
     ClearDeferredEquipFireContext();
 
@@ -3457,9 +3475,67 @@ void AUTWeaponFix::FireShot()
 			ClientRot.Normalize();
 		}
 
+        NCFrameShot::FScope LocalFrame;
+        TGuardValue<NCFrameShot::FScope*> FrameScope(NCFrameShot::Trace, &LocalFrame);
+        NCFrameShot::FPacket Ordinary;
+        Ordinary.Aim = ClientRot;
+        const bool bEligible = !bBufferedShockDispatch && UTOwner && bFPFireFromCenter &&
+            NCFrameShot::Enabled() && IsDrawnViewRifle(this, CurrentFireMode) &&
+            bTrackHitScanReplication && InstantHitInfo.IsValidIndex(CurrentFireMode) &&
+            InstantHitInfo[CurrentFireMode].DamageType != nullptr &&
+            InstantHitInfo[CurrentFireMode].ConeDotAngle <= 0.f &&
+            (!ProjClass.IsValidIndex(CurrentFireMode) || !ProjClass[CurrentFireMode]);
+        if (bEligible)
+        {
+            NCFrameHistory::Reference Ref;
+            FRotator Aim = FRotator::ZeroRotator;
+            FVector Eye = FVector::ZeroVector;
+            const float Stamp = UTOwner->GetCurrentSynchTime(false);
+            const float Muzzle = bFPIgnoreInstantHitFireOffset ? 0.f : FireOffset.X;
+            const TCHAR* Why = !NCFrameShot::PeerFor(this, UTOwner) ? TEXT("peer") :
+                (Stamp <= 0.f || Stamp == 1.f) ? TEXT("stamp") :
+                !NCFrameView::Ready(this, UTOwner, Aim, Eye) ? NCFrameView::Reason() :
+                NCFrameHistory::Read(UTOwner, this, Stamp, Ref, Eye, Aim, Muzzle, false);
+            if (FCString::Strcmp(Why,TEXT("ok")) == 0 && NCCoreLane(this,GetFireStartLoc(),ClientRot.Vector(),Eye,Aim.Vector()))
+                Why = TEXT("core");
+            if (FCString::Strcmp(Why,TEXT("ok")) == 0)
+            {
+                Ordinary.Stamp = Stamp;
+                Ordinary.Origin = GetFireStartLoc();
+                const FVector Direction = GetAdjustedAim(Ordinary.Origin).Vector();
+                const auto& Info = InstantHitInfo[CurrentFireMode];
+                const FVector End = Ordinary.Origin + Direction * Info.TraceRange;
+                FHitResult Check;
+                AUTWeaponFix::HitScanTrace(Ordinary.Origin, End, Info.TraceHalfSize, Check, 0.f);
+                AUTCharacter* Body = Cast<AUTCharacter>(Check.Actor.Get());
+                FVector Delta;
+                float Miss;
+                if (Body && ShotIntersectsRenderedCapsule(Body, Ordinary.Origin, End,
+                    Info.TraceHalfSize, Delta, Miss))
+                {
+                    Ordinary.Claim = Body;
+                    if (IsA<AUTPlusSniper>() && Body->GetMesh())
+                    {
+                        const FVector Head = Body->GetMesh()->GetSocketLocation(Body->HeadBone)
+                            + FVector(0.f,0.f,Body->HeadHeight);
+                        if (FMath::PointDistToLine(Head,Direction,Check.Location) < Body->HeadRadius * Body->HeadScale)
+                            Ordinary.Head = Head - Body->GetActorLocation();
+                    }
+                }
+                LocalFrame.Weapon = this;
+                LocalFrame.Mode = CurrentFireMode;
+                LocalFrame.Start = Eye + Aim.Vector()*Muzzle;
+                LocalFrame.bView = true;
+                ClientRot = Aim;
+            }
+            if (NCFrameShot::Debug())
+                UE_LOG(LogUTWeaponFix,Log,TEXT("[NCFrame] CLIENT event=%d applied=%d reason=%s"),
+                    NextEventIndex,int(LocalFrame.bView),Why);
+        }
+
 		// A buffered Shock shot was scoped by its payload callback before this
 		// pretrace. Normal shots retain their existing timing path.
-		if (bBufferedShockDispatch)
+		if (bBufferedShockDispatch || LocalFrame.bView)
 		{
 			CachedTransactionalRotation = ClientRot;
 			ScopedTransactionalAimWeapons.Add(this);
@@ -3490,6 +3566,13 @@ void AUTWeaponFix::FireShot()
 			FHitResult PreHit;
 			HitScanTrace(SpawnLocation, EndTrace, InstantHitInfo[CurrentFireMode].TraceHalfSize, PreHit, 0.0f);
 			ClientHitChar = Cast<AUTCharacter>(PreHit.Actor.Get());
+            if (LocalFrame.bView && (LocalFrame.bIncomplete ||
+                LocalFrame.BodiesRead != NCFrameView::Count()))
+            {
+                // The actor set changed between capture and trace. All ordinary.
+                LocalFrame.bIncomplete = true;
+                ClientHitChar = nullptr;
+            }
 
 			// [HitAttrib.Client] capture: the anchor-trace result BEFORE the visual
 			// filter, and the visual offset/missBy the filter measured.
@@ -3549,15 +3632,28 @@ void AUTWeaponFix::FireShot()
 			// renders the forced model's own head mesh here, so this IS "the head I saw". The server clamps
 			// it into the head band and uses a normal sphere (see UTPlusSniper), so it can't be abused.
 			// Zero = no claim (an honest head offset is never zero — the head is always above body centre).
-			if (ClientHitChar != nullptr && ClientHitChar->GetMesh())
+			if (ClientHitChar != nullptr && !IsA<AUTPlusShockRifle>() && ClientHitChar->GetMesh())
 			{
-				const FVector RenderedHead = ClientHitChar->GetMesh()->GetSocketLocation(ClientHitChar->HeadBone)
-					+ FVector(0.f, 0.f, ClientHitChar->HeadHeight);
+				FVector RenderedHead, HeadBase;
+                if (LocalFrame.bView)
+                {
+                    if (!NCFrameView::Head(ClientHitChar,RenderedHead,HeadBase))
+                    {
+                        LocalFrame.bIncomplete = true;
+                        RenderedHead = HeadBase = FVector::ZeroVector;
+                    }
+                }
+                else
+                {
+                    RenderedHead = ClientHitChar->GetMesh()->GetSocketLocation(ClientHitChar->HeadBone)
+                        + FVector(0.f,0.f,ClientHitChar->HeadHeight);
+                    HeadBase = ClientHitChar->GetActorLocation();
+                }
 				const bool bThroughHead = FMath::PointDistToLine(RenderedHead, FireDir, PreHit.Location)
 					< ClientHitChar->HeadRadius * ClientHitChar->HeadScale;
 				if (bThroughHead)
 				{
-					ClientHeadOffset = RenderedHead - ClientHitChar->GetActorLocation();
+					ClientHeadOffset = RenderedHead - HeadBase;
 				}
 			}
 
@@ -3654,10 +3750,20 @@ void AUTWeaponFix::FireShot()
         const FVector ClientFireLoc = GetFireStartLoc();
         if (NCFireDiagnostics::Enabled()) NCFireDiagnostics::Record(this, TEXT("SEND"), CurrentFireMode, NextEventIndex, 0,
             NCFireDiagnostics::WireTimestamp(ClientTimestamp));
-		ServerStartFireFixed(CurrentFireMode, NextEventIndex, ClientTimestamp,
-			ClientRot, ClientHitChar, ZOffset, ClientHeadOffset, ClientMoveTime, ClientFireLoc);
+        if (LocalFrame.bView && !LocalFrame.bIncomplete && ClientMoveTime == Ordinary.Stamp)
+        {
+            // Reserved negative timestamp except legacy -1. Never enqueue or retry an offer.
+            ServerStartFireFixed(CurrentFireMode, NextEventIndex, ClientTimestamp,
+                ClientRot, ClientHitChar, ZOffset, ClientHeadOffset, -ClientMoveTime, ClientFireLoc);
+        }
+        const FRotator WireRot = LocalFrame.bView ? Ordinary.Aim : ClientRot;
+        AUTCharacter* WireClaim = LocalFrame.bView ? Ordinary.Claim.Get() : ClientHitChar;
+        const FVector WireHead = LocalFrame.bView ? Ordinary.Head : ClientHeadOffset;
+        const FVector WireOrigin = LocalFrame.bView ? Ordinary.Origin : ClientFireLoc;
+        ServerStartFireFixed(CurrentFireMode, NextEventIndex, ClientTimestamp,
+            WireRot, WireClaim, ZOffset, WireHead, ClientMoveTime, WireOrigin);
         QueueResendStartFireFixed(CurrentFireMode, NextEventIndex, ClientTimestamp,
-            ClientRot, ClientHitChar, ZOffset, ClientHeadOffset, ClientMoveTime, ClientFireLoc);
+            WireRot, WireClaim, ZOffset, WireHead, ClientMoveTime, WireOrigin);
 
 		// Existing fake-projectile/effect path for non-buffered shots. Buffered
 		// Shock already staged the same rotation before its pretrace.
@@ -3733,12 +3839,66 @@ void AUTWeaponFix::FireShot()
                 ClearDeferredEquipFireContext(true, TEXT("anchor_expired_before_dispatch"));
                 return;
             }
+            auto& Choice = AcceptedContext.Frame;
+            if (Choice.bCanApply)
+            {
+                NCFrameHistory::Reference Ref;
+                const auto& Offer = Choice.Offer;
+                const float Muzzle = bFPIgnoreInstantHitFireOffset ? 0.f : FireOffset.X;
+                const FVector Offset = Offer.Aim.Vector() * Muzzle;
+                if (!bAnchorDispatchValid || NCFireAnchor::Mode() != 1 ||
+                    !NCFrameShot::PeerFor(this,UTOwner) || Offer.Mode != CurrentFireMode ||
+                    Offer.Event != AcceptedContext.FireEventIndex ||
+                    AcceptedContext.bDeferredEquip || AcceptedContext.bDeferredState || AcceptedContext.bDeferredRate ||
+                    FindFireAnchor(this) || FindServerRateDispatch(this) ||
+                    (Offer.bClaim && !IsLiveHitscanTarget(Offer.Claim.Get())) ||
+                    FCString::Strcmp(NCFrameHistory::Read(UTOwner,this,Offer.Stamp,Ref,Offer.Origin,Offer.Aim,Muzzle,true),TEXT("ok")) ||
+                    Ref.Earlier!=Choice.Earlier || !Choice.ServerEye.Equals(Ref.ServerEye,.1f))
+                    Choice.Reason = TEXT("dispatch");
+                else if (!IsDrawnViewRifle(this,CurrentFireMode) ||
+                    NCCoreLane(this,UTOwner->GetPawnViewLocation(),AcceptedContext.ClientViewRot.Vector(),Choice.Eye,Offer.Aim.Vector()))
+                    Choice.Reason = TEXT("core");
+                else if (!NCFrameHistory::Clear(UTOwner,Choice.ServerEye,Choice.Eye,Offset))
+                    Choice.Reason = TEXT("cover");
+                else
+                {
+                    // Atomic commit. Until this point the original request is intact.
+                    AcceptedContext.ClientViewRot = Offer.Aim;
+                    AcceptedContext.ClientHitChar = Offer.Claim;
+                    AcceptedContext.ClientHeadOffset = Offer.bClaim ? Offer.Head : FVector::ZeroVector;
+                    AcceptedContext.ResolvedZOffset = UTOwner->GetPawnViewLocation().Z - UTOwner->GetActorLocation().Z;
+                    Choice.bApplied = true;
+                    Choice.Reason = TEXT("frame");
+                }
+            }
             LiveContext->bShotDispatched = true;
         }
         FServerRateDispatchScope RateScope(this, bAcceptedRequestDispatch ? &AcceptedContext : nullptr,
             GetWorld()->GetTimeSeconds());
         FFireAnchorScope AnchorScope(this, AcceptedContext.Anchor, GetWorld()->GetTimeSeconds());
         const FDeferredEquipFireContext* DeferredContext = &AcceptedContext;
+        NCFrameShot::FScope ServerFrame;
+        if (bAcceptedRequestDispatch && IsDrawnViewRifle(this,CurrentFireMode) &&
+            (!NCRegularShock(this) || AcceptedContext.Frame.bApplied))
+        {
+            ServerFrame.Weapon = this;
+            ServerFrame.Event = AcceptedContext.FireEventIndex;
+            ServerFrame.Order.Mode = NCFrameShot::OrderPolicy.GetValueOnGameThread();
+            ServerFrame.Mode = CurrentFireMode;
+            ServerFrame.Start = AcceptedContext.Frame.Start;
+            ServerFrame.Decision = &AcceptedContext.Frame;
+            ServerFrame.bView = AcceptedContext.Frame.bApplied;
+            // Without an accepted offer use the original 329 aim/start and only
+            // server-owned sight lines. Never import the failed offer's eye.
+            if ((ServerFrame.Order.Mode==4 || ServerFrame.Order.Mode==5) && !ServerFrame.bView && UTOwner)
+            {
+                AcceptedContext.Frame.ServerEye=UTOwner->GetPawnViewLocation();
+                AcceptedContext.Frame.Eye=AcceptedContext.Frame.ServerEye;
+            }
+            ServerFrame.Claim = AcceptedContext.ClientHitChar;
+            ServerFrame.bClaim = ServerFrame.Claim.IsValid();
+        }
+        TGuardValue<NCFrameShot::FScope*> FrameScope(NCFrameShot::Trace,&ServerFrame);
 
 		const bool bPreviousTransactionalFire = bIsTransactionalFire;
 		const bool bPreviousScopedAim = HasScopedTransactionalAim(this);
@@ -3865,6 +4025,33 @@ void AUTWeaponFix::FireShot()
 		// 3. SPAWN PROJECTILE
 		UE_LOG(LogUTWeaponFix, Verbose, TEXT("[FireShot] Server spawning Mode %d projectile"), CurrentFireMode);
 		Super::FireShot();
+        if (ServerFrame.bLogged && ServerFrame.Decision)
+        {
+            AUTCharacter* Resolved = ServerFrame.Result.Get();
+            if (NCFrameShot::Debug())
+            {
+                const auto& O=ServerFrame.Order;
+                UE_LOG(LogUTWeaponFix,Warning,TEXT("[NCOrder] SHOT event=%d mode=%d applied=%d path=%s reason=%s target=%s blocker=%s age=%.6f ack=%.6f missing=%d checked=%d miss=%.5f mask=%d"),
+                    ServerFrame.Event,O.Mode,int(ServerFrame.bView),O.Path,O.Reason,*GetNameSafe(O.Target.Get()),*GetNameSafe(O.Blocker.Get()),
+                    O.Age*1000.f,O.Ack,O.Missing,O.Checked,O.Miss,O.Mask);
+                if (O.Mode==4 || O.Mode==5)
+                {
+                    UE_LOG(LogUTWeaponFix,Warning,TEXT("[NCFour] ORDER event=%d applied=%d admission=%s still=%d stillTarget=%d missingTarget=%d missingOther=%d culled=%d movingShadow=%d movingBlocked=%d older=%d newer=%d posture=%d discontinuous=%d eyeGap=%.4f"),
+                        ServerFrame.Event,int(ServerFrame.bView),ServerFrame.Decision->Reason,O.Still,O.StillTarget,
+                        O.MissingTarget,O.MissingOther,O.Culled,O.MovingShadow,O.MovingBlocked,
+                        O.MissingOlder,O.MissingNewer,O.BadPosture,O.Discontinuous,
+                        FVector::Dist(ServerFrame.Decision->Eye,ServerFrame.Decision->ServerEye));
+                    if (O.Mode==5)
+                    {
+                        UE_LOG(LogUTWeaponFix,Warning,TEXT("[NCFive] FINAL event=%d moving=%d slide=%d changed=%d rejected=%d back=%d offer=%s"),
+                            ServerFrame.Event,O.SameMoving,O.SameSlide,O.GapChanged,O.GapRejected,ServerFrame.Decision->Earlier,ServerFrame.Decision->Reason);
+                    }
+                }
+            }
+            NCShotTelemetry::Observe(this,ServerFrame.Event,ServerFrame.Mode,ServerFrame.bClaim,Resolved != nullptr,
+                Resolved && Resolved == ServerFrame.Claim.Get(),ServerFrame.bView && !ServerFrame.bClaim,
+                ServerFrame.bView,ServerFrame.bBlocked ? TEXT("blocked_final") : ServerFrame.Decision->Reason);
+        }
         if (FireProvenance()) UE_LOG(LogUTWeaponFix, Warning,
             TEXT("[NCFireAuth] SHOT_END source=%s weapon=%s mode=%d event=%d generation=%u lftAfter=%.4f attempts=%d spawns=%d"),
             Observation.Source, *GetName(), Observation.Mode, Observation.Event, Observation.Generation,
@@ -4491,6 +4678,54 @@ void AUTWeaponFix::ServerStartFireFixed_Implementation(uint8 FireModeNum, int32 
             TEXT("reason=329_protocol_or_loaded_rocket_transport"));
         return;
     }
+    NCFrameShot::FPacket Offer;
+    NCFrameShot::FPeer* Peer = NCFrameShot::PeerFor(this,UTOwner);
+    if (ClientMoveTime < 0.f && ClientMoveTime != -1.f)
+    {
+        // Sidecar never fires, queues, increments an event, or consumes a move.
+        if (Peer && NCFrameShot::Enabled() && NCFireAnchor::Mode() == 1 &&
+            IsDrawnViewRifle(this, FireModeNum) && UTOwner && UTOwner->GetWeapon() == this &&
+            GetWorld() && !FixedRetryWeapons.Contains(this))
+        {
+            NCFrameShot::FPacket& Pending = Peer->Pending;
+            Pending = NCFrameShot::FPacket();
+            Pending.Event = InFireEventIndex;
+            Pending.Mode = FireModeNum;
+            Pending.Stamp = -ClientMoveTime;
+            Pending.ClientTime = ClientTimestamp;
+            Pending.At = GetWorld()->GetTimeSeconds();
+            Pending.Aim = ClientViewRot;
+            Pending.Origin = ClientFireLoc;
+            Pending.bClaim = ClientHitChar != nullptr;
+            Pending.Claim = ClientHitChar;
+            Pending.Head = ClientHeadOffset;
+        }
+        return;
+    }
+    if (Peer)
+    {
+        const auto Pending = Peer->Pending;
+        Peer->Pending = NCFrameShot::FPacket();
+        const float Age = GetWorld() ? GetWorld()->GetTimeSeconds()-Pending.At : -1.f;
+        if (Pending.Event == InFireEventIndex && Pending.Mode == FireModeNum &&
+            Pending.Stamp == ClientMoveTime && Pending.ClientTime == ClientTimestamp &&
+            Age >= 0.f && Age <= .020f && !FixedRetryWeapons.Contains(this) &&
+            NCFrameShot::Enabled() && NCFireAnchor::Mode() == 1)
+            Offer = Pending;
+        if(NCFrameShot::Debug() && (NCFrameShot::OrderPolicy.GetValueOnGameThread()==4 || NCFrameShot::OrderPolicy.GetValueOnGameThread()==5))
+        {
+            const TCHAR* Outcome = Offer.Event!=INDEX_NONE ? TEXT("paired") :
+                Pending.Event==INDEX_NONE ? TEXT("absent") :
+                Pending.Event!=InFireEventIndex ? TEXT("event") :
+                Pending.Mode!=FireModeNum ? TEXT("mode") :
+                Pending.Stamp!=ClientMoveTime ? TEXT("stamp") :
+                Pending.ClientTime!=ClientTimestamp ? TEXT("time") :
+                (Age<0.f || Age>.020f) ? TEXT("age") :
+                FixedRetryWeapons.Contains(this) ? TEXT("retry") : TEXT("off");
+            UE_LOG(LogUTWeaponFix,Warning,TEXT("[NCFour] OFFER event=%d pending=%d pair=%s ageMs=%.5f stamp=%.6f"),
+                int(InFireEventIndex),Pending.Event,Outcome,Age*1000.f,ClientMoveTime);
+        }
+    }
     if (NCFireDiagnostics::Enabled()) NCFireDiagnostics::Record(this, TEXT("RECEIVE"), FireModeNum, InFireEventIndex, 0,
         NCFireDiagnostics::WireTimestamp(ClientTimestamp) + FString::Printf(TEXT(" retry=%d"), FixedRetryWeapons.Contains(this)));
     // 1. VALIDATION (Your existing transactional checks)
@@ -4694,6 +4929,7 @@ void AUTWeaponFix::ServerStartFireFixed_Implementation(uint8 FireModeNum, int32 
         NewContext.ExpectedFiringState = RequestedFiringState;
         NewContext.WaitingState = CurrentState;
         NewContext.bAcceptedViaRetry = FixedRetryWeapons.Contains(this);
+        if (Offer.Event != INDEX_NONE) NewContext.Frame.Reason = TEXT("ineligible");
         const AUTPlayerController* AnchorPC = UTOwner ? Cast<AUTPlayerController>(UTOwner->Controller) : nullptr;
         float AnchorRTT = 0.f;
         if (bRequestedTransactional && AnchorPC && !AnchorPC->IsLocalController()
@@ -4707,9 +4943,45 @@ void AUTWeaponFix::ServerStartFireFixed_Implementation(uint8 FireModeNum, int32 
             // scope which may be active during a re-entrant weapon callback.
             const float AnchorBase = FMath::Clamp(AnchorRTT - FMath::Max(0.f, GetConfiguredHitscanFudgeMs()),
                 0.f, FMath::Max(0.f, MaxRewindMs)) * 0.0005f;
+            auto& Choice = NewContext.Frame;
+            NCFrameHistory::Reference Ref;
+            bool bTry = Offer.Event != INDEX_NONE && NewContext.bDispatchReady &&
+                !NewContext.bAcceptedViaRetry && !bQueuedDeferredCharged &&
+                bFPFireFromCenter && IsDrawnViewRifle(this, FireModeNum) &&
+                InstantHitInfo[FireModeNum].DamageType != nullptr;
+            if (bTry)
+            {
+                const float Muzzle = bFPIgnoreInstantHitFireOffset ? 0.f : FireOffset.X;
+                Choice.Reason = NCFrameHistory::Read(UTOwner,this,ClientMoveTime,Ref,
+                    Offer.Origin,Offer.Aim,Muzzle,true,InFireEventIndex);
+                Choice.Earlier=Ref.Earlier;
+                bTry = FCString::Strcmp(Choice.Reason,TEXT("ok")) == 0;
+                if (bTry && Offer.bClaim && (!Offer.Claim.IsValid() || Offer.Claim.Get() == UTOwner ||
+                    Offer.Claim->GetWorld() != GetWorld() || !IsLiveHitscanTarget(Offer.Claim.Get())))
+                {
+                    bTry = false;
+                    Choice.Reason = TEXT("claim_identity");
+                }
+            }
+            TGuardValue<const NCFrameHistory::Reference*> RefScope(NCFrameHistory::Active,bTry ? &Ref : nullptr);
+            // Consume exactly one original marked move. Shadow-only anchor admission,
+            // with no change to the normal prediction time or time of dispatch.
             NewContext.Anchor = NCFireAnchor::Resolve(this, UTOwner, FireModeNum, InFireEventIndex,
-                ClientMoveTime, ClientFireLoc, ClientViewRot, AnchorBase,
+                ClientMoveTime, bTry ? Offer.Origin : FVector(ClientFireLoc),
+                bTry ? Offer.Aim : ClientViewRot, AnchorBase,
                 AnchorRTT, FMath::Max(0.f, MaxRewindMs) * 0.0005f);
+            if (bTry)
+            {
+                if (!NewContext.Anchor.bValid) Choice.Reason = TEXT("anchor");
+                else
+                {
+                    Choice.Offer = Offer;
+                    Choice.ServerEye = Ref.ServerEye;
+                    Choice.Eye = Ref.ClientEye;
+                    Choice.Start = Offer.Origin;
+                    Choice.bCanApply = true;
+                }
+            }
         }
         NewContext.Source = bQueuedDeferredRate ? TEXT("DeferredRate")
             : bQueuedDeferredEquip ? TEXT("DeferredEquip")
@@ -5123,6 +5395,17 @@ bool AUTWeaponFix::IsChargedRocketStateWedged(UUTWeaponStateFiringChargedRocket_
 void AUTWeaponFix::Tick(float DeltaTime)
 {
     Super::Tick(DeltaTime);
+    if (Role == ROLE_Authority && UTOwner && NCFrameShot::Enabled() &&
+        NCFireAnchor::Mode() == 1 && UTOwner->GetWeapon() == this &&
+        IsDrawnViewRifle(this,0) && !NCFrameShot::PeerFor(this,UTOwner))
+    {
+        APlayerController* PC = Cast<APlayerController>(UTOwner->Controller);
+        if (PC && !PC->IsLocalController() && PC->GetNetConnection())
+        {
+            NCFrameShot::Grant(this,UTOwner);
+            ClientConfirmFireEvent(NCFrameShot::AdvertMode,NCFrameShot::Advert);
+        }
+    }
 #if !UE_SERVER
 	RefreshShockInputTrace();
 	if (ShockInputTraceInputComponent != nullptr)
@@ -6264,10 +6547,22 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
 
                 // now see if trace would hit the capsule
                 float CollisionHeight = Target->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+                float FrameRadius = 0.f;
+                const bool bVisualClaim = Role < ROLE_Authority && NCFrameShot::IsFrameTrace(this);
+                if (bVisualClaim)
+                {
+                    if (!NCFrameShot::ApplyBody(Target,TargetLocation,FrameRadius,CollisionHeight))
+                    {
+                        NCFrameShot::Trace->bIncomplete = true;
+                        continue;
+                    }
+                    ++NCFrameShot::Trace->BodiesRead;
+                    ExtraHitPadding = 0.f;
+                }
                 ApplyHitscanSlidePosture(Target,
                     ((TargetSampleTime > 0.f) && (Role == ROLE_Authority)) ? TargetSampleTime : 0.f,
                     TargetLocation, CollisionHeight);
-                float CollisionRadius = Target->GetCapsuleComponent()->GetScaledCapsuleRadius();
+                float CollisionRadius = bVisualClaim ? FrameRadius : Target->GetCapsuleComponent()->GetScaledCapsuleRadius();
                 const float TargetEffectiveRadius =
                     FMath::Min(CollisionRadius, CollisionHeight);
 
@@ -6330,7 +6625,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
                 const float TargetSelectionRadius = TargetEffectiveRadius +
                     TraceRadius + ExtraHitPadding;
                 float CandidateEntryDistance = BIG_NUMBER;
-                const bool bHasCandidateEntry = (bRenderAuthoritativeTargeting || bBoundedHistoricalShot) &&
+                const bool bHasCandidateEntry = (bVisualClaim || bRenderAuthoritativeTargeting || bBoundedHistoricalShot) &&
                     bHitTarget &&
                     RayCapsuleEntryDistance(TargetLocation, TargetAxisHalfLength,
                         TargetSelectionRadius, CandidateEntryDistance);
@@ -6340,8 +6635,9 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
                 // entry ordering so different postures/radii cannot let a
                 // farther surface beat a nearer one.
                 const bool bShouldSelectTarget = bHitTarget &&
-                    ((bRenderAuthoritativeTargeting || bBoundedHistoricalShot)
-                        ? (bHasCandidateEntry && CandidateEntryDistance < BestTargetEntryDistance)
+                    ((bVisualClaim || bRenderAuthoritativeTargeting || bBoundedHistoricalShot)
+                        ? (bHasCandidateEntry && CandidateEntryDistance < BestTargetEntryDistance &&
+                           (!bVisualClaim || !Hit.bBlockingHit || CandidateEntryDistance < PawnTraceLength))
                         : (!BestTarget || ((ClosestPoint - StartLocation).SizeSquared() <
                             (BestPoint - StartLocation).SizeSquared())));
                 if (bShouldSelectTarget)
@@ -6656,7 +6952,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
 					HasClearPathToCapsuleSurface(ClosestPoint,
 						ClosestCapsulePoint, AltEffectiveRadius);
 
-				if (bSearchHit && bSearchOutsideClear)
+                if (bSearchHit && bSearchOutsideClear)
 				{
 					// RESCUE LEAD GATE: judge the position THIS rung credits.
 					// Evaluated only for geometrically-accepted rungs, so an
@@ -6839,6 +7135,43 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
         }
     }
 
+    // A plausible client eye cannot see around a server-side corner. Validate
+    // the final entry point after every normal search/rescue, before awarding it.
+    bool bBlockedFrame = false;
+    NCFrameShot::FScope* Observed = NCFrameShot::Trace;
+    if (Role == ROLE_Authority && Observed && Observed->Weapon==this && Observed->Decision && !Observed->bLogged)
+    {
+        auto& O=Observed->Order;
+        O.Ack=RenderAuthorityRTTMs;
+        if (Observed->bView || O.Mode==4 || O.Mode==5)
+        {
+            bool bTiming=false;
+            O.Age=GetHitValidationRenderTime(0.f,bTiming)+.0005f*O.Ack;
+            O.bClock=bTiming && O.Ack>0.f && FMath::IsFinite(O.Age) && O.Age>0.f && O.Age<=.250f;
+            O.bTeam=bTeammatesBlockHitscan;
+            O.From=StartLocation;
+            O.To=Hit.Location;
+            O.TraceRadius=TraceRadius;
+            O.Reason=TEXT("no_target");
+        }
+    }
+    // Preserve weapon selection, then validate its final candidate and the
+    // potential blockers at one time. A primary pick at a different time
+    // cannot veto a crossing on its own. The fallback gets no client eye.
+    if (BestTarget && Role == ROLE_Authority && Observed && Observed->Weapon==this &&
+        Observed->Decision && !Observed->bLogged && (Observed->bView || Observed->Order.Mode==4 || Observed->Order.Mode==5))
+    {
+        const float Back = FMath::Sqrt(FMath::Max(0.f,BestCollisionRadius * BestCollisionRadius -
+            (BestPoint - BestCapsulePoint).SizeSquared()));
+        const FVector Entry = BestPoint + Back * (StartLocation - EndTrace).GetSafeNormal();
+        if (!NCFrameShot::AllowOrdered(*Observed, UTOwner, BestTarget, Entry, false, 0.f))
+        {
+            BestTarget = nullptr;
+            bBlockedFrame = true;
+            bLastUnclaimedRenderDemoted = true;
+            LastHitscanPaddedRadius = 0.f;
+        }
+    }
     if (BestTarget)
     {
         // we found a player to hit, so update hit result
@@ -7030,6 +7363,12 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
 
     if (Role == ROLE_Authority)
     {
+        if (Observed && Observed->Weapon == this && Observed->Decision && !Observed->bLogged)
+        {
+            Observed->bLogged = true;
+            Observed->Result = Cast<AUTCharacter>(Hit.Actor.Get());
+            Observed->bBlocked = bBlockedFrame;
+        }
         OnServerHitScanResult(Hit, ActualPredictionTime);
     }
 }
@@ -7109,6 +7448,8 @@ FVector AUTWeaponFix::GetFireStartLoc(uint8 FireMode)
 	// it for the stock origin calculation and for the opt-in projectile-origin
 	// experiment below; the experiment remains disabled by default.
 	const uint8 ResolvedFireMode = (FireMode == 255) ? CurrentFireMode : FireMode;
+    if (NCFrameShot::IsFrameTrace(this) && NCFrameShot::Trace->Mode == ResolvedFireMode)
+        return NCFrameShot::Trace->Start;
     if (const FServerRateDispatchScope* Rate = FindServerRateDispatch(this))
     {
         if (Rate->Context->FireMode == ResolvedFireMode) return Rate->Context->RateFireOrigin;
@@ -8073,7 +8414,9 @@ void AUTWeaponFix::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
             150.f, AUTCharacter::StaticClass()));
         if (IsLiveHitscanTarget(AltTarget) && IsServerRateTargetHistoryValid(AltTarget, PredictionTime) &&
             (AltTarget->GetVelocity().IsNearlyZero() || bCheckMovingHeadSphere) &&
-            AltTarget->IsHeadShot(SpawnLocation, FireDir, 1.1f, UTOwner, PredictionTime))
+            AltTarget->IsHeadShot(SpawnLocation, FireDir, 1.1f, UTOwner, PredictionTime) &&
+            NCFrameAllowHead(this, AltTarget, AltTarget->GetHeadLocation(PredictionTime),
+                1.1f * AltTarget->HeadRadius * AltTarget->HeadScale))
         {
             Hit = FHitResult(AltTarget, AltTarget->GetCapsuleComponent(),
                 SpawnLocation + FireDir * ((AltTarget->GetHeadLocation() - SpawnLocation).Size() -
@@ -9765,6 +10108,12 @@ void AUTWeaponFix::ClearFireEventsFixed()
 // When server ACKs a shot, remove it from the retry queue so we stop bothering the server
 void AUTWeaponFix::ClientConfirmFireEvent_Implementation(uint8 FireModeNum, int32 InAuthorizedEventIndex)
 {
+    if (FireModeNum == NCFrameShot::AdvertMode && InAuthorizedEventIndex == NCFrameShot::Advert)
+    {
+        NCFrameShot::Grant(this, UTOwner);
+        if (NCFrameShot::Enabled()) NCFrameView::Start();
+        return;
+    }
     if (ClientFireEventIndex.IsValidIndex(FireModeNum))
     {
         // Capture expected index BEFORE overwriting
@@ -9833,6 +10182,12 @@ void AUTWeaponFix::ClientConfirmFireEvent_Implementation(uint8 FireModeNum, int3
 
 void AUTWeaponFix::ClientConfirmFireEvent_Implementation(uint8 FireModeNum, int32 InAuthorizedEventIndex)
 {
+    if (FireModeNum == NCFrameShot::AdvertMode && InAuthorizedEventIndex == NCFrameShot::Advert)
+    {
+        NCFrameShot::Grant(this, UTOwner);
+        if (NCFrameShot::Enabled()) NCFrameView::Start();
+        return;
+    }
     if (FireModeNum == 1 && Cast<AUTPlusWeap_RocketLauncher>(this)) return; // 329 volley receipts own charged rockets.
     NCFireDiagnostics::Record(this, TEXT("ACK_RECEIVED"), FireModeNum, InAuthorizedEventIndex);
 	if (RocketPrimaryDiagFor(this, FireModeNum))
