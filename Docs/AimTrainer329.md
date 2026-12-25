@@ -360,8 +360,10 @@ still need a playtest after rebuilding.
   clients. Visible head size and body capsule do not change. This includes
   NCP's inline claimed-head validation, not just the ordinary `IsHeadShot` call.
   Pop-up and airborne headshot bonuses retain their normal radius.
-- Every trainer target now requires
-  `/Game/RestrictedAssets/Character/Base/Blueprints/Base_3p_AnimBP_UT3` and holds
+- Normal, Instagib and SaCTF targets load
+  `/Game/Tests/NCPFootwork415/ABP_NCP_B415` from MutAnnouncers at spawn.
+  This lets downloaded paks mount after native class initialization. A missing
+  class fails trainer setup without changing the first-person arms. Each target holds
   a cosmetic stock shock-rifle attachment. It has no weapon collision or
   firing inventory. Forced-model enemy colors/brightness apply to the trainer
   mesh; model selection cannot replace its skeleton, size or animation class.
@@ -388,7 +390,7 @@ previous lava reference was absent from retail and produced a CDO
 default-property error on startup. Scenario changes keep the rendered goo top
 aligned with the corresponding target-retirement height.
 
-Rebuild the plugin and verify that the UT3 animation and stock goo,
+Rebuild the plugin and verify that the shared animation and stock goo,
 jump-pad, shock-attachment and NCP weapon assets are available in the cooked
 installation. No new map asset was authored. Portable tests exercise native
 trainer methods and the backend protocol; they do not replace an actual

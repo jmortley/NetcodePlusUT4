@@ -33,14 +33,8 @@ ANCAimTrainerTarget::ANCAimTrainerTarget(const FObjectInitializer& ObjectInitial
         if (Template && Template->GetMesh())
         {
             GetMesh()->SetRelativeTransform(Template->GetMesh()->GetRelativeTransform());
-            GetMesh()->SetAnimInstanceClass(Template->GetMesh()->AnimClass);
         }
     }
-    // Use the requested UT3 third-person animation set on every target variant.
-    // Missing UT3 content fails HasCharacterAssets instead of changing the preset.
-    static ConstructorHelpers::FClassFinder<UAnimInstance> TrainerAnimation(
-        TEXT("/Game/RestrictedAssets/Character/Base/Blueprints/Base_3p_AnimBP_UT3"));
-    GetMesh()->SetAnimInstanceClass(TrainerAnimation.Class);
     // Third-person attachment supplies the rifle stance and hand placement.
     // Targets need no firing weapon, inventory, or combat controller.
     static ConstructorHelpers::FClassFinder<AUTWeaponAttachment> TrainerRifle(
@@ -79,16 +73,16 @@ ANCAimTrainerSACTFTarget::ANCAimTrainerSACTFTarget(const FObjectInitializer& Obj
 void ANCAimTrainerTarget::PostInitializeComponents()
 {
     Super::PostInitializeComponents();
-    // EnsureArena validates immediately after SpawnActor, including while the
-    // world is beginning play. PostInitializeComponents precedes that return;
-    // BeginPlay need not have run yet. Preserve the pawn animation class because
-    // Malcolm's CharacterContent mesh deliberately has no AnimClass of its own.
+    // Downloaded paks can mount after native class defaults are constructed.
+    // Resolve the shared target animation at spawn, before EnsureArena checks
+    // the returned pawn. Never cache a failed lookup across a later mount.
     if (CharacterData)
     {
-        UClass* PawnAnimClass = GetMesh()->AnimClass;
         ApplyCharacterData(CharacterData);
-        GetMesh()->SetAnimInstanceClass(PawnAnimClass);
     }
+    UClass* TrainerAnimation = LoadClass<UAnimInstance>(nullptr,
+        TEXT("/Game/Tests/NCPFootwork415/ABP_NCP_B415.ABP_NCP_B415_C"));
+    GetMesh()->SetAnimInstanceClass(TrainerAnimation);
 }
 
 void ANCAimTrainerTarget::ApplyCharacterData(TSubclassOf<AUTCharacterContent> /*Data*/)

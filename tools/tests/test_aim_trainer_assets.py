@@ -1,7 +1,7 @@
 """Compile target and trainee initialization against UT's content/pawn separation.
 
 CharacterContent intentionally has a mesh with no animation Blueprint. The
-stock pawn Blueprint supplies that class and capsule-relative mesh transform.
+shared animation loads after pak mounting. The stock pawn supplies the mesh transform.
 The adapter models ApplyCharacterData's class-default scale rule and UT's local
 cosmetic attachment lifecycle, not an Unreal asset loader; a packaged playtest
 is still required for the real cooked assets and animation Blueprint.
@@ -194,7 +194,13 @@ struct AUTCharacter {
 UClass* AvailableBaseTemplate = nullptr;
 UClass* AvailablePlayerTemplate = nullptr;
 UClass* AvailableRifleTemplate = nullptr;
-UClass* AvailableUT3Animation = nullptr;
+UClass* AvailableSharedAnimation = nullptr;
+int AnimationLookups = 0;
+template<class T> UClass* LoadClass(void*,const char* path) {
+    ++AnimationLookups;
+    return std::string(path)=="/Game/Tests/NCPFootwork415/ABP_NCP_B415.ABP_NCP_B415_C"
+        ? AvailableSharedAnimation : nullptr;
+}
 namespace ConstructorHelpers {
 template<class T> struct FClassFinder {
     UClass* Class;
@@ -203,7 +209,6 @@ template<class T> struct FClassFinder {
         if (asset == "/Game/RestrictedAssets/Blueprints/BaseUTCharacter") Class = AvailableBaseTemplate;
         else if (asset == "/Game/RestrictedAssets/Blueprints/DefaultCharacter") Class = AvailablePlayerTemplate;
         else if (asset == "/Game/RestrictedAssets/Weapons/ShockRifle/ShockAttachment") Class = AvailableRifleTemplate;
-        else if (asset == "/Game/RestrictedAssets/Character/Base/Blueprints/Base_3p_AnimBP_UT3") Class = AvailableUT3Animation;
     }
 };
 }
@@ -275,8 +280,7 @@ int main(int argc, char** argv) {
     const std::string name = argv[1];
     FObjectInitializer initializer;
     UClass animation;
-    UClass ut3Animation;
-    AvailableUT3Animation = name == "missing_template" || name == "missing_ut3" ? nullptr : &ut3Animation;
+    UClass sharedAnimation;
     UClass handsAnimation;
     UClass rifleTemplate;
     AvailableRifleTemplate = name == "missing_rifle" ? nullptr : &rifleTemplate;
@@ -330,12 +334,14 @@ int main(int argc, char** argv) {
     skin.Body.Relative.Yaw = -90.f;
     Require(!skin.Body.AnimClass, "fixture must reproduce CharacterContent without AnimClass");
     ANCAimTrainerTarget target(initializer);
+    Require(AnimationLookups==0, "trainer accessed the downloaded animation during construction");
+    AvailableSharedAnimation = name == "missing_template" || name == "missing_shared" ? nullptr : &sharedAnimation;
     target.ClassDefaultMeshScale = target.Body.Relative.Scale;
     target.CharacterData = &skin;
     target.PostInitializeComponents();
     if (name == "spawn_ready") {
         Require(target.HasCharacterAssets(), "native target rejected the valid stock skin");
-        Require(target.Body.AnimClass == &ut3Animation, "lost pawn animation class to skin's null AnimClass");
+        Require(target.Body.AnimClass == &sharedAnimation, "lost pawn animation class to skin's null AnimClass");
         Require(target.PostInitCalls == 1 && target.BeginCalls == 0, "assets depend on BeginPlay");
         Require(target.Body.Relative.Z == -110.f && target.Body.Relative.Yaw == -90.f,
                 "mesh did not inherit stock capsule-relative placement");
@@ -343,20 +349,20 @@ int main(int argc, char** argv) {
         target.BeginPlay();
         Require(target.Applies == 1 && target.BeginCalls == 1 && target.VisibilityUpdates == 1,
                 "BeginPlay reapplied assets or lost visibility initialization");
-    } else if (name == "explicit_ut3") {
-        Require(target.HasCharacterAssets()&&target.Body.AnimClass==&ut3Animation,
-                "targets still inherited the unspecified stock animation instead of explicit UT3");
+    } else if (name == "explicit_shared") {
+        Require(target.HasCharacterAssets()&&target.Body.AnimClass==&sharedAnimation,
+                "targets still inherited the unspecified stock animation instead of the shared Blueprint");
         target.PostInitializeComponents();
-        Require(target.Body.AnimClass==&ut3Animation,
-                "skin reapplication replaced explicit UT3 animation");
+        Require(target.Body.AnimClass==&sharedAnimation,
+                "skin reapplication replaced the shared Blueprint animation");
         ANCAimTrainerInstagibTarget igTarget(initializer);
         igTarget.CharacterData=&skin;igTarget.PostInitializeComponents();
-        Require(igTarget.Body.AnimClass==&ut3Animation,
-                "instagib target constructor lost shared UT3 animation");
+        Require(igTarget.Body.AnimClass==&sharedAnimation,
+                "instagib target lost the shared animation");
         ANCAimTrainerSACTFTarget saTarget(initializer);
         saTarget.CharacterData=&skin;saTarget.PostInitializeComponents();
-        Require(saTarget.Body.AnimClass==&ut3Animation,
-                "SACTF target constructor lost shared UT3 animation");
+        Require(saTarget.Body.AnimClass==&sharedAnimation,
+                "SACTF target lost the shared animation");
         ANCAimTrainerCharacter trainee(initializer);
         Require(trainee.Body.AnimClass==&animation&&trainee.Hands.AnimClass==&handsAnimation,
                 "target animation selection changed trainee body or first-person arms");
@@ -459,7 +465,7 @@ int main(int argc, char** argv) {
         target.PostInitializeComponents();
         Require(target.Body.Relative.Scale == .8f && target.Body.Relative.Z == -110.f,
                 "reapplication compounded skin scale or lost authored offset");
-        Require(target.Body.AnimClass == &ut3Animation, "reapplication lost pawn animation");
+        Require(target.Body.AnimClass == &sharedAnimation, "reapplication lost pawn animation");
     } else if (name == "dedicated_pose") {
         Require(target.Body.MeshComponentUpdateFlag == EMeshComponentUpdateFlag::AlwaysTickPoseAndRefreshBones,
                 "unrendered head bones stop updating on the dedicated server");
@@ -467,8 +473,16 @@ int main(int argc, char** argv) {
                 "target cannot animate/move independently of a bot controller");
         Require(target.Move.Nav.bCanCrouch && target.Move.MaxWalkSpeedCrouched == 315.f,
                 "controllerless target lacks authored crouch capability or speed");
-    } else if (name == "missing_template" || name == "missing_mesh" || name == "missing_ut3") {
+    } else if (name == "missing_template" || name == "missing_mesh" || name == "missing_shared") {
         Require(!target.HasCharacterAssets(), "unusable target incorrectly accepted");
+        if (name == "missing_shared") {
+            AvailableSharedAnimation = &sharedAnimation;
+            ANCAimTrainerTarget retry(initializer);
+            retry.CharacterData=&skin;
+            retry.PostInitializeComponents();
+            Require(retry.HasCharacterAssets() && retry.Body.AnimClass==&sharedAnimation,
+                    "a lookup before pak mount poisoned the next target spawn");
+        }
     } else if (name == "instagib_defaults") {
         ANCAimTrainerInstagibCharacter trainee(initializer);
         ANCAimTrainerInstagibTarget igTarget(initializer);
@@ -483,7 +497,7 @@ int main(int argc, char** argv) {
         igTarget.ClassDefaultMeshScale = igTarget.Body.Relative.Scale;
         igTarget.CharacterData = &skin;
         igTarget.PostInitializeComponents(); igTarget.PostInitializeComponents();
-        Require(igTarget.Body.Relative.Scale == .95f*.8f && igTarget.Body.AnimClass == &ut3Animation,
+        Require(igTarget.Body.Relative.Scale == .95f*.8f && igTarget.Body.AnimClass == &sharedAnimation,
                 "instagib skin reapplication lost class-default scale or animation");
         Require(trainee.Move.MaxWalkSpeed == 940.f && igTarget.Move.MaxWalkSpeed == 940.f
                 && trainee.Move.DodgeAirControl == .6f && igTarget.Move.DodgeAirControl == .6f,
@@ -536,7 +550,7 @@ class AimTrainerAssetTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_target_mesh_stays_locked_and_enemy_tint_restores_without_pose_restart(self): self.run_case("locked_model_tint")
-    def test_explicit_ut3_animation_survives_skin_and_preserves_trainee_arms(self): self.run_case("explicit_ut3")
+    def test_explicit_shared_animation_survives_skin_and_preserves_trainee_arms(self): self.run_case("explicit_shared")
     def test_valid_skin_without_anim_class_is_ready_before_begin_play(self): self.run_case("spawn_ready")
     def test_skin_scale_does_not_compound(self): self.run_case("scale_stable")
     def test_stock_rifle_spawns_locally_and_follows_target_reuse(self): self.run_case("rifle_lifecycle")
@@ -545,7 +559,7 @@ class AimTrainerAssetTests(unittest.TestCase):
     def test_dedicated_target_does_not_require_cosmetic_rifle_actor(self): self.run_case("rifle_dedicated")
     def test_dedicated_server_pose_refresh_is_preserved(self): self.run_case("dedicated_pose")
     def test_missing_pawn_template_fails_closed(self): self.run_case("missing_template")
-    def test_missing_ut3_animation_fails_instead_of_using_stock_pose(self): self.run_case("missing_ut3")
+    def test_missing_shared_animation_fails_instead_of_using_stock_pose(self): self.run_case("missing_shared")
     def test_missing_skin_mesh_fails_closed(self): self.run_case("missing_mesh")
     def test_trainee_inherits_body_and_first_person_defaults_with_native_movement(self): self.run_case("trainee_defaults")
     def test_trainee_missing_template_does_not_crash(self): self.run_case("trainee_missing_template")
