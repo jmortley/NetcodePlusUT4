@@ -57,6 +57,7 @@ class NETCODEPLUS_API AElimPlusHUD : public AUTHUD
 	GENERATED_UCLASS_BODY()
 
 	virtual void BeginPlay() override;
+	virtual void PostRender() override;
 	virtual void DrawHUD() override;
 	virtual bool ShouldDrawMinimap() override;
 	virtual FLinearColor GetBaseHUDColor() override;
@@ -104,6 +105,8 @@ class NETCODEPLUS_API AElimPlusHUD : public AUTHUD
 	void DrawPreMatchTeamPreview();
 
 private:
+	TSharedPtr<struct FElimPlusRoundView, ESPMode::ThreadSafe> RoundView;
+
 	/** Cache roster/order and remote presentation at 120 Hz. The local player is
 	 * refreshed every render frame, as are all Canvas animation/draw calculations. */
 	void BuildPlayerSnapshot(AUTGameState* GS, AUTPlayerState* ScorerPS);

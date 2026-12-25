@@ -19,6 +19,16 @@
 #include "UTHUDWidget_SpectatorSlideOut.h"
 #include "UTHUDWidget_Spectator.h"
 #include "EngineUtils.h"
+#if !UE_SERVER
+#include "ElimPlusGame.h"
+#include "Engine/GameInstance.h"
+#include "Camera/PlayerCameraManager.h"
+#include "CanvasItem.h"
+#include "CanvasTypes.h"
+#include "RHIStaticStates.h"
+#include "RenderingThread.h"
+#include "SceneView.h"
+#endif
 
 namespace
 {
@@ -594,6 +604,146 @@ void AElimPlusHUD::DrawSpectatorTarget()
 	Canvas->DrawColor = AccentColor.ToFColor(true);
 	NCPlusHUDDrawCall::DrawResolvedText(Canvas, MediumFont, NameDrawText,
 		PanelX + (PanelW - NameW) * 0.5f, PanelY + PadY + HeaderH + Gap, NameScale, NameScale, Canvas->DrawColor);
+}
+
+#if !UE_SERVER
+// ResetPlayersForNewRound destroys the winner before the staggered restart
+// reaches us. UT can then render from the controller (or follow a new pawn)
+// even while the replicated match state still says RoundCooldown. Keep one
+// outgoing frame per local HUD, including the HUD itself and any spawn FX.
+struct FElimPlusRoundView
+{
+	// Game thread only. Weak identities distinguish the new life of the same player.
+	TSet<TWeakObjectPtr<AUTCharacter>> Outgoing;
+	bool bHolding = false;
+	bool bHadCharacterView = false;
+	bool bSawInProgress = false;
+
+	explicit FElimPlusRoundView(UWorld* World)
+	{
+		for (auto It = World->GetPawnIterator(); It; ++It)
+		{
+			if (AUTCharacter* Character = Cast<AUTCharacter>(It->Get()))
+			{
+				Outgoing.Add(Character);
+			}
+		}
+	}
+
+	bool HasNewCharacter(UWorld* World) const
+	{
+		for (auto It = World->GetPawnIterator(); It; ++It)
+		{
+			AUTCharacter* Character = Cast<AUTCharacter>(It->Get());
+			if (Character && !Outgoing.Contains(Character))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Render thread only. No CPU readback, screenshot request or GPU wait.
+	FTexture2DRHIRef Frame;
+
+	void CopyFrame(FRHICommandListImmediate& Commands, FRenderTarget* Target, bool bHold)
+	{
+		const FTexture2DRHIRef& BackBuffer = Target->GetRenderTargetTexture();
+		if (!BackBuffer.IsValid()) return;
+
+		const uint32 Width = BackBuffer->GetSizeX(), Height = BackBuffer->GetSizeY();
+		const bool bMatches = Frame.IsValid() && Frame->GetSizeX() == Width
+			&& Frame->GetSizeY() == Height && Frame->GetFormat() == BackBuffer->GetFormat();
+		if (!bHold)
+		{
+			if (!bMatches)
+			{
+				FRHIResourceCreateInfo Info;
+				Frame = RHICreateTexture2D(Width, Height, BackBuffer->GetFormat(), 1, 1,
+					TexCreate_ShaderResource, Info);
+			}
+			Commands.CopyToResolveTarget(BackBuffer, Frame, true, FResolveParams());
+		}
+		else if (bMatches)
+		{
+			Commands.CopyToResolveTarget(Frame, BackBuffer, true, FResolveParams());
+		}
+		else if (Frame.IsValid())
+		{
+			// The player resized the window mid-handoff. Scale the saved image
+			// instead of copying mismatched resources or showing the live scene.
+			FTexture Saved;
+			Saved.TextureRHI = Frame;
+			Saved.SamplerStateRHI = TStaticSamplerState<SF_Bilinear>::GetRHI();
+			Saved.bIgnoreGammaConversions = true;
+			FCanvas Overlay(Target, nullptr, 0.f, 0.f, 0.f, GMaxRHIFeatureLevel);
+			FCanvasTileItem Tile(FVector2D::ZeroVector, &Saved, FVector2D(Width, Height), FLinearColor::White);
+			Tile.BlendMode = SE_BLEND_Opaque;
+			Overlay.DrawItem(Tile);
+			Overlay.Flush_RenderThread(Commands);
+		}
+	}
+};
+#endif
+
+void AElimPlusHUD::PostRender()
+{
+	Super::PostRender();
+#if !UE_SERVER
+	UWorld* World = GetWorld();
+	AUTGameState* GS = World ? World->GetGameState<AUTGameState>() : nullptr;
+	const FName State = GS ? GS->GetMatchState() : NAME_None;
+	const bool bCooldown = State == FName(TEXT("RoundCooldown")) || State == MatchState::MatchIntermission;
+	if (!bCooldown && !RoundView.IsValid()) return;
+
+	AUTPlayerState* PS = UTPlayerOwner ? UTPlayerOwner->UTPlayerState : nullptr;
+	if ((!bCooldown && State != MatchState::InProgress) || !PS || PS->bOnlySpectator
+		|| !GS->GameModeClass || !GS->GameModeClass->IsChildOf(AElimPlusGame::StaticClass())
+		|| !World->GetGameInstance() || World->GetGameInstance()->GetLocalPlayers().Num() != 1)
+	{
+		RoundView.Reset();
+		return;
+	}
+	if (!Canvas || !Canvas->Canvas || !Canvas->SceneView) return;
+
+	if (!RoundView.IsValid() || (bCooldown && RoundView->bSawInProgress))
+	{
+		RoundView = MakeShareable(new FElimPlusRoundView(World));
+	}
+	FElimPlusRoundView& View = *RoundView;
+	AUTCharacter* Own = Cast<AUTCharacter>(UTPlayerOwner->GetPawn());
+	const AActor* Viewed = Canvas->SceneView->ViewActor;
+	if (!bCooldown)
+	{
+		View.bSawInProgress = true;
+		// GetViewTarget() on AUTPlayerController can return the pawn before
+		// the camera manager has left its fallback. Require both to agree.
+		if (Own && !View.Outgoing.Contains(Own) && Viewed == Own && UTPlayerOwner->PlayerCameraManager
+			&& UTPlayerOwner->PlayerCameraManager->GetViewTarget() == Own && !UTPlayerOwner->IsBehindView())
+		{
+			RoundView.Reset();
+			return;
+		}
+	}
+
+	// Continue live winner cycling until the old target disappears or any
+	// new character arrives. Actor and match-state channels can arrive in
+	// either order. Once held, never refresh from a potential spawn frame.
+	const bool bCharacterView = Cast<AUTCharacter>(Viewed) != nullptr;
+	View.bHolding |= !bCooldown || (View.bHadCharacterView && !bCharacterView) || View.HasNewCharacter(World);
+	View.bHadCharacterView |= bCharacterView;
+
+	FCanvas* SceneCanvas = Canvas->Canvas;
+	SceneCanvas->Flush_GameThread();
+	using FSharedRoundView = TSharedPtr<FElimPlusRoundView, ESPMode::ThreadSafe>;
+	ENQUEUE_UNIQUE_RENDER_COMMAND_THREEPARAMETER(ElimPlusRoundFrame,
+		FSharedRoundView, Saved, RoundView,
+		FRenderTarget*, Target, SceneCanvas->GetRenderTarget(),
+		bool, bHold, View.bHolding,
+		{
+			Saved->CopyFrame(RHICmdList, Target, bHold);
+		});
+#endif
 }
 
 void AElimPlusHUD::DrawHUD()

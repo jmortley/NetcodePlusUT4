@@ -49,6 +49,7 @@ namespace UnrealBuildTool.Rules
 			if (Target.Type != TargetRules.TargetType.Server)
 			{
 				PrivateDependencyModuleNames.Add("ImageWrapper");
+				PrivateDependencyModuleNames.Add("RHI"); // ElimPlus intermission frame copy
 			}
 			// Local trainer account uploads use a private, certificate-verified
 			// Windows transport rather than this engine's permissive Curl defaults.
