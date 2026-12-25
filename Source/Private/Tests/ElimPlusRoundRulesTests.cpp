@@ -105,6 +105,8 @@ bool FElimPlusRoundRulesTest::RunTest(const FString& Parameters)
 	auto NewPlayer = [&](int32 Index)
 	{
 		APlayerController* PC = World->SpawnActor<APlayerController>();
+		// This transient world has not run PostInitializeComponents.
+		World->AddController(PC);
 		AUTPlayerState* PS = World->SpawnActor<AUTPlayerState>();
 		PS->SetOwner(PC);
 		PS->PlayerName = FString::Printf(TEXT("Roster%d"), Index);
@@ -146,6 +148,47 @@ bool FElimPlusRoundRulesTest::RunTest(const FString& Parameters)
 	}
 	TestEqual(TEXT("Red stays at four"), Game->Teams[0]->GetSize(), uint32(4));
 	TestEqual(TEXT("Blue stays at four"), Game->Teams[1]->GetSize(), uint32(4));
+
+	// Deck regression. The opening roster is full even if the session's
+	// counter is low and a spectator disconnects during the preview.
+	const FString SavedOptions = Game->OptionsString;
+	const int32 SavedCount = Game->NumPlayers;
+	Game->OptionsString = TEXT("?MaxPlayers=8?MaxSpectators=2");
+	Game->NumPlayers = 7;
+	APlayerController* Viewer = NewPlayer(100);
+	Viewer->PlayerState->bOnlySpectator = true;
+	TestTrue(TEXT("Eight humans plus a viewer block a ninth player"), Game->IsPlayerLoginFull(TEXT("?SpectatorOnly=0")));
+	TestFalse(TEXT("Viewer requests still go to stock spectator approval"), Game->IsPlayerLoginFull(TEXT("?SpectatorOnly=1")));
+	Viewer->Destroy();
+	TestTrue(TEXT("A spectator departure cannot open a player slot"), Game->IsPlayerLoginFull(TEXT("")));
+	TestTrue(TEXT("Client options cannot raise the cap"), Game->IsPlayerLoginFull(TEXT("?MaxPlayers=16")));
+
+	AUTPlayerState* Member = CastChecked<AUTPlayerState>(Players[0]->PlayerState);
+	const bool bWasSpectating = Member->bIsSpectator;
+	Member->bIsSpectator = true;
+	TestTrue(TEXT("Eliminated players keep their slot"), Game->IsPlayerLoginFull(TEXT("")));
+	Member->bOnlySpectator = true;
+	TestFalse(TEXT("Seven humans and a spectator leave a player slot"), Game->IsPlayerLoginFull(TEXT("")));
+	Member->bOnlySpectator = false;
+	Member->bIsSpectator = bWasSpectating;
+	Member->bIsInactive = true;
+	TestFalse(TEXT("Inactive records do not block a replacement"), Game->IsPlayerLoginFull(TEXT("")));
+	Member->bIsInactive = false;
+	Member->bIsABot = true;
+	TestFalse(TEXT("Fill bots leave room for humans"), Game->IsPlayerLoginFull(TEXT("")));
+	Member->bIsABot = false;
+	Member->bIsDemoRecording = true;
+	TestFalse(TEXT("The demo recorder does not occupy a slot"), Game->IsPlayerLoginFull(TEXT("")));
+	Member->bIsDemoRecording = false;
+
+	Game->OptionsString = TEXT("?MaxPlayers=10");
+	TestFalse(TEXT("Five per side allows a ninth player"), Game->IsPlayerLoginFull(TEXT("")));
+	Game->OptionsString = TEXT("?MaxPlayers=6");
+	TestTrue(TEXT("Already over capacity blocks further joins"), Game->IsPlayerLoginFull(TEXT("")));
+	Game->OptionsString = TEXT("?MaxPlayers=0");
+	TestFalse(TEXT("Zero retains stock unlimited semantics"), Game->IsPlayerLoginFull(TEXT("")));
+	Game->OptionsString = SavedOptions;
+	Game->NumPlayers = SavedCount;
 
 	AUTTeamInfo* ShortTeam = CastChecked<AUTPlayerState>(Players[0]->PlayerState)->Team;
 	ShortTeam->RemoveFromTeam(Players[0]);

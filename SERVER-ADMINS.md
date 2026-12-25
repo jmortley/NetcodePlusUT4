@@ -715,12 +715,17 @@ The `?Key=Value` tokens NetcodePlus itself parses (in addition to stock UT4 opti
 | `?AllowConcede` | bool | `1` (on) | all NCPlus team modes | `0` / `false` / `no` (any casing) disables the **gg concede vote** for that ruleset — see §4.2. Absent or unrecognised = **on**, so a typo can't silently disable it. This is the per‑ruleset switch, and it is the only way to separate **iCTF from regular CTF**: they are the same gamemode class (`ANCPlusCTFGameMode` + the instagib mutator), so nothing keyed on the mode itself can tell them apart. |
 | `?GracePeriod` | int s | `10` (min 3) | CTF/iCTF | Grace window after a flag event before advantage/OT logic acts. |
 | `?HalftimeDuration` | int s | *(BP)* | CTF/iCTF | Halftime length (1v1/2v2 only; auto‑off for 3v3+). |
+| `?MaxPlayers` | int | Session limit | ElimPlus | Set this to the ruleset's total playing slots, e.g. `8` for 4v4. At login, ElimPlus counts human players including those waiting for the next round. Spectator-only viewers use `?MaxSpectators` separately. Fill bots can still be replaced. This check also runs with team balancing off. |
 | `?MaxPoints` | int | *(BP)* | ShockDom | Number of control points to spawn. |
 | `?GoalScore` | int | *(BP)* | ShockDom, Wipeout | Score target (re‑read by the plugin to keep the BP default when absent). |
 | `?PugId` | int | `-1` | CTF/iCTF, Wipeout | Marks a bot PUG; enables auto‑pause‑on‑drop and `?PugTeams` pinning. |
 | `?PugTeams` | string | *(empty)* | CTF/iCTF, Wipeout | Bot‑balanced roster (`<id>:<team>,…`, team 0=red/1=blue) — pins players to a side. |
 | `?Captains` | string | *(empty)* | all NCPlus | Per‑team captains (`<id>,<id>`) allowed to pause; needs `[NetcodePlus] bAllowCaptainPause=true`. |
 | `?BotApiUrl` / `?BotApiToken` | string | *(→ `[BOT_EVENTS]`)* | any (bot events) | PUG‑bot event sink + auth. |
+
+For an unexpected full ElimPlus match, search the instance log for `[ElimSlots]`.
+The final login check records the live roster, engine counters and limits when it rejects a player.
+Spectator departures during PlayerIntro also log the counters before and after logout.
 
 Stock options the plugin **reads/honors** but doesn't parse itself (listed so you know they matter):
 `?HostId` (host pause / scoreboard host badge), `?BalanceTeams` (false skips the Glicko rebalance),

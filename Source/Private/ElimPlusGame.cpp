@@ -16,6 +16,8 @@
 //#include "ArenaPlayerCameraManager.h"
 #include "UTTeamGameMode.h"
 #include "UTGameState.h"
+#include "GameFramework/GameSession.h"
+#include "HAL/IConsoleManager.h"
 #include "UTHUD_InstantReplay.h"
 #include "UTCharacter.h"
 #include "UTWeapon.h"
@@ -411,6 +413,57 @@ void AElimPlusGame::HandlePlayerIntro()
 	{
 		RebalanceTeamsForMatchStart();
 	}
+}
+
+bool AElimPlusGame::IsPlayerLoginFull(const FString& Options) const
+{
+	// Only the server's map URL can supply the ruleset limit. A hub can run
+	// different rulesets on the same instance. Keep stock's unlimited setting.
+	const int32 Limit = UGameplayStatics::GetIntOption(OptionsString, TEXT("MaxPlayers"),
+		GameSession ? GameSession->MaxPlayers : DefaultMaxPlayers);
+	if (Limit <= 0) return false;
+
+	// Match the roles that InitNewPlayer and AUTGameMode::Login force to
+	// spectator-only. Stock still validates the request and spectator capacity.
+	if (UGameplayStatics::ParseOption(Options, TEXT("SpectatorOnly")) == TEXT("1") ||
+		EvalBoolOptions(UGameplayStatics::ParseOption(Options, TEXT("CastingGuide")), false) ||
+		(bCasterControl && EvalBoolOptions(UGameplayStatics::ParseOption(Options, TEXT("Caster")), false)))
+	{
+		return false;
+	}
+
+	int32 Humans = 0;
+	for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
+	{
+		const APlayerController* PC = It->Get();
+		if (!PC || PC->IsPendingKillPending()) continue;
+		const AUTPlayerState* PS = Cast<AUTPlayerState>(PC->PlayerState);
+		// Eliminated and waiting players still occupy slots even while spectating.
+		if (!PS || PS->bOnlySpectator || PS->bIsInactive || PS->bIsABot || PS->bIsDemoRecording) continue;
+		++Humans;
+	}
+	if (Humans < Limit) return false;
+
+	// A normal full server usually refuses the request in PreLogin. Preserve
+	// the counts when a request reaches the final check, without logging URLs.
+	IConsoleVariable* MaxOverride = IConsoleManager::Get().FindConsoleVariable(TEXT("net.MaxPlayersOverride"));
+	UE_LOG(LogGameMode, Warning, TEXT("[ElimSlots] denied state=%s live=%d count=%d travel=%d spectators=%d limit=%d sessionMax=%d override=%d"),
+		*GetMatchState().ToString(), Humans, NumPlayers, NumTravellingPlayers, NumSpectators, Limit,
+		GameSession ? GameSession->MaxPlayers : -1, MaxOverride ? MaxOverride->GetInt() : -1);
+	return true;
+}
+
+APlayerController* AElimPlusGame::Login(UPlayer* NewPlayer, ENetRole InRemoteRole, const FString& Portal,
+	const FString& Options, const FUniqueNetIdRepl& UniqueId, FString& ErrorMessage)
+{
+	// Several clients can pass PreLogin before the last slot is taken.
+	// Recount immediately before Super creates a controller and assigns a team.
+	if (GetNetMode() != NM_Standalone && IsPlayerLoginFull(Options))
+	{
+		ErrorMessage = TEXT("Server full.");
+		return nullptr;
+	}
+	return Super::Login(NewPlayer, InRemoteRole, Portal, Options, UniqueId, ErrorMessage);
 }
 
 void AElimPlusGame::PostLogin(APlayerController* NewPlayer)
@@ -4132,7 +4185,15 @@ void AElimPlusGame::Logout(AController* Exiting)
 		}
 	}
 
+	const bool bViewerLeaving = DepartingPS && DepartingPS->bOnlySpectator && !DepartingPS->bIsDemoRecording;
+	const int32 PlayersBefore = NumPlayers;
+	const int32 ViewersBefore = NumSpectators;
 	Super::Logout(Exiting);
+	if (bViewerLeaving && (GetMatchState() == MatchState::PlayerIntro || NumPlayers != PlayersBefore || NumSpectators != ViewersBefore - 1))
+	{
+		UE_LOG(LogGameMode, Warning, TEXT("[ElimSlots] spectator logout state=%s count=%d->%d spectators=%d->%d travel=%d"),
+			*GetMatchState().ToString(), PlayersBefore, NumPlayers, ViewersBefore, NumSpectators, NumTravellingPlayers);
+	}
 
 	// A disconnect is an authoritative roster transition just like a death for
 	// caster presentation. Controller cleanup removes PlayerState after Logout
