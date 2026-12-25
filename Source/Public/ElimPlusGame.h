@@ -330,6 +330,8 @@ public:
 	virtual void HandleMatchHasStarted() override;
 	virtual void HandlePlayerIntro() override;
 	virtual void HandleMatchHasEnded() override;
+	virtual APlayerController* Login(UPlayer* NewPlayer, ENetRole InRemoteRole, const FString& Portal,
+		const FString& Options, const FUniqueNetIdRepl& UniqueId, FString& ErrorMessage) override;
 	virtual void PostLogin(APlayerController* NewPlayer) override;
 	virtual bool ReadyToStartMatch_Implementation() override;
 	virtual void DefaultTimer() override;
@@ -619,6 +621,7 @@ protected:
 #if WITH_DEV_AUTOMATION_TESTS
 	friend class FElimPlusRoundRulesTest;
 #endif
+	bool IsPlayerLoginFull(const FString& Options) const;
 	TMap<FString, int32> RoundStartAmmoByClass;
 	void LoadRoundStartAmmo(const FString& ModIni);
 	void ApplyRoundStartAmmo(AUTCharacter* Pawn) const;
