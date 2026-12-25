@@ -13,6 +13,9 @@ bool NCFrameValidateUpgrade(AUTWeaponFix* W, AUTCharacter* Target, bool bCandida
     using namespace NCFrameShot;
     const FScope* S=NCFrameShot::Trace;
     if (!S || S->Weapon!=W || !S->Decision || (S->Order.Mode!=4 && S->Order.Mode!=5)) return bCandidate;
+    // A body-only B6 ray cannot be re-awarded or upgraded by a head
+    // test on the B5 clock. Explicit head offers stay on the full B5 path.
+    if (S->Six.bUse) return false;
     const FOrder& O=S->Order;
     const bool bFive=O.Mode==5;
     const bool bTrySlide=bFive && bSecondary && !bCandidate && SlideEntry;
@@ -182,7 +185,13 @@ bool NCFrameSlideContact(AUTPlusSniper* W, AUTCharacter* Primary,
         if (!O.bTeam && GS && GS->OnSameTeam(Shooter,P)) continue;
         FOrderBody Body;
         bool bStill=false, bMoving=false, bSlide=false;
-        if (!ReadBody5(P,O.Age,Body,bStill,bMoving,nullptr,false,&bSlide)) continue;
+        if(S->Six.bUse)
+        {
+            if(S->Six.Excludes(P))continue;
+            if(!ReadSix(*S,P,Body))continue;
+            bSlide=S->Six.Find(P)->bSlide;
+        }
+        else if (!ReadBody5(P,O.Age,Body,bStill,bMoving,nullptr,false,&bSlide)) continue;
         if (!bSlide && P!=Primary) continue;
         const FVector Center=HeadCenter4(P,O.Age,Body);
         const float R=NCFrameHeadRadius(W,P,bSlide);

@@ -35,6 +35,7 @@ namespace NCFrameView
         TWeakObjectPtr<UCapsuleComponent> Capsule;
         FVector Actor;
         FVector Center;
+        NCB6::FMark Mark;
         FVector HeadPoint;
         bool bHasHead = false;
         float Radius;
@@ -49,6 +50,7 @@ namespace NCFrameView
         uint64 Frame = 0;
         float Time = 0.f;
         double RealTime = 0.;
+        float Cadence=0.f;
         TWeakObjectPtr<UWorld> World;
         TWeakObjectPtr<AUTPlayerController> Controller;
         TWeakObjectPtr<APlayerCameraManager> Camera;
@@ -160,6 +162,10 @@ namespace NCFrameView
         S.Aim = Dir.Rotation().GetNormalized();
         S.Aim.Roll = 0.f;
         if (S.Aim.ContainsNaN()) return TEXT("ViewAim");
+        const float Dt=World->GetDeltaSeconds();
+        if (S.World.Get()!=World || S.Shooter.Get()!=Shooter || S.Weapon.Get()!=Weapon || S.Cadence<=0.f)
+            S.Cadence=Dt;
+        else S.Cadence+=FMath::Clamp(Dt/.16f,0.f,1.f)*(Dt-S.Cadence);
         S.World = World;
         S.Time = World->GetTimeSeconds();
         S.RealTime = FPlatformTime::Seconds();
@@ -182,6 +188,7 @@ namespace NCFrameView
             const FPrimitiveComponentId Id = Target->GetMesh()->ComponentId;
             if (View.HiddenPrimitives.Contains(Id) ||
                 (View.ShowOnlyPrimitives.Num() && !View.ShowOnlyPrimitives.Contains(Id))) return TEXT("BodyHidden");
+            if(NCB6::Enable.GetValueOnGameThread()==1)Body.Mark=NCB6::Observe(Target,S.RealTime);
             S.Bodies.Add(Body);
         }
         return nullptr;

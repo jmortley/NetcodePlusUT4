@@ -35,6 +35,13 @@ namespace NCFrameShot
         FVector Center;
         float Radius, Height;
     };
+    static bool ReadSix(const FScope& S,AUTCharacter* P,FOrderBody& B)
+    {
+        const auto* Body=S.Six.Find(P);
+        if(!Body)return false;
+        B.Pawn=P; B.Center=Body->Center; B.Radius=Body->Radius; B.Height=Body->Height;
+        return true;
+    }
     static bool ReadBody(AUTCharacter* P, float Age, FOrderBody& B, bool* bSlide=nullptr)
     {
         const auto* T=Cast<ATeamArenaCharacter>(P);
@@ -317,7 +324,9 @@ namespace NCFrameShot
 
         FOrderBody Chosen;
         bool bStill=false, bMoving=false;
-        const bool bTargetValid=O.Mode==5 ? ReadBody5(Target,O.Age,Chosen,bStill,bMoving,&O,true) :
+        const bool bSix=S.Six.bUse && !bHead;
+        if(bSix && S.bIncomplete) { O.Reason=TEXT("roster"); return false; }
+        const bool bTargetValid=bSix ? ReadSix(S,Target,Chosen) : O.Mode==5 ? ReadBody5(Target,O.Age,Chosen,bStill,bMoving,&O,true) :
             O.Mode==4 ? ReadBody4(Target,O.Age,Chosen,bStill,bMoving,&O,true) :
             ReadBody(Target,O.Age,Chosen);
         FVector Entry=OriginalPoint;
@@ -354,7 +363,7 @@ namespace NCFrameShot
             const float Dist=FVector::Dist(OnRay,OnAxis);
             O.Miss=Dist-(R+(bHead?0.f:O.TraceRadius));
             const float Pad=(!bHead && S.bClaim) ?
-                FMath::Clamp(CVarHitscanSearchPadding.GetValueOnGameThread(),0.f,25.f):0.f;
+                (bSix ? S.Six.Pad : FMath::Clamp(CVarHitscanSearchPadding.GetValueOnGameThread(),0.f,25.f)):0.f;
             if (!FMath::IsFinite(O.Miss) || O.Miss>=Pad)
             {
                 O.Reason=TEXT("miss");
@@ -381,10 +390,12 @@ namespace NCFrameShot
             AUTCharacter* P=Cast<AUTCharacter>(*It);
             if (P==Shooter || P==Target || !AUTWeaponFix::IsLiveHitscanTarget(P)) continue;
             if (!O.bTeam && GS && GS->OnSameTeam(Shooter,P)) continue;
+            if (bSix && S.Six.Excludes(P)) continue;
             FOrderBody B;
-            if (!(O.Mode==5 ? ReadBody5(P,O.Age,B,bStill,bMoving,&O) :
+            if (!(bSix ? ReadSix(S,P,B) : O.Mode==5 ? ReadBody5(P,O.Age,B,bStill,bMoving,&O) :
                   O.Mode==4 ? ReadBody4(P,O.Age,B,bStill,bMoving,&O) : ReadBody(P,O.Age,B)))
             {
+                if (bSix) { O.Reason=TEXT("roster"); return false; }
                 if (O.Mode==4 || O.Mode==5)
                 {
                     if (bMoving && (Occludes(Eyes[0],Entry,B) || Occludes(Eyes[1],Entry,B))) ++O.MovingBlocked;

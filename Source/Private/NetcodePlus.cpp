@@ -3,6 +3,8 @@
 #include "NCNetworkPingWorker.h"
 #include "NCClientFireTiming.h"
 #include "NCFireAnchor.h"
+extern void NCB6Start();
+extern void NCB6Stop();
 #include "NCAimTrainerLocalHttp.h"
 #include "Modules/ModuleManager.h"
 #include "HAL/IConsoleManager.h"
@@ -1382,6 +1384,7 @@ void FNetcodePlus::StartupModule()
 #endif
     NCClientFireTiming::Startup();
     NCFireAnchor::Startup();
+    NCB6Start();
 
 	// First: hand the launcher's login credential from the environment back onto
 	// the command line, before any consumer reads it (see ApplyLauncherAuthHandoff).
@@ -1691,6 +1694,7 @@ void FNetcodePlus::ShutdownModule()
         UE_LOG(LogTemp, Warning, TEXT("Aim trainer HTTP shutdown is still draining native callbacks."));
     }
     NCClientFireTiming::Shutdown();
+    NCB6Stop();
     NCFireAnchor::Shutdown();
 	if (GAimTrainConsoleCommand)
 	{

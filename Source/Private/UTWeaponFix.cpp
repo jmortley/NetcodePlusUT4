@@ -56,9 +56,11 @@
 DEFINE_LOG_CATEGORY_STATIC(LogUTWeaponFix, Log, All);
 #include "NCShotTelemetry.inl"
 static bool NCShouldCapture(AUTWeaponFix*, AUTCharacter*);
+#include "NCB6Types.inl"
 #include "NCFrameView.inl"
 #include "NCFrameShot.inl"
 #include "NCFrameHistory.inl"
+#include "NCB6.inl"
 static bool NCShouldCapture(AUTWeaponFix* Weapon, AUTCharacter* Shooter)
 {
     return NCFrameShot::Enabled() && IsDrawnViewRifle(Weapon,0) && NCFrameShot::PeerFor(Weapon,Shooter);
@@ -3752,6 +3754,31 @@ void AUTWeaponFix::FireShot()
             NCFireDiagnostics::WireTimestamp(ClientTimestamp));
         if (LocalFrame.bView && !LocalFrame.bIncomplete && ClientMoveTime == Ordinary.Stamp)
         {
+#if !UE_SERVER
+            // Only the recipient of the new advert can send these non-firing
+            // records. The original B5 offer and ordinary commit follow unchanged.
+            auto* Peer6=NCFrameShot::PeerFor(this,UTOwner);
+            if(Peer6 && Peer6->bSix && NCB6::Enabled() && ClientHitChar && ClientHeadOffset.IsZero())
+            {
+                const auto& View=NCFrameView::Snapshot();
+                const int32 Count=View.Bodies.Num();
+                const int32 Period=FMath::RoundToInt(View.Cadence*10000.f);
+                if(Count>0 && Count<=NCB6::MaxBodies && Period>=10 && Period<=250 &&
+                   ClientMoveTime>0.f && ClientMoveTime<524288.f)
+                {
+                    for(int32 J=0;J<Count;J+=2)
+                    {
+                        const auto& L=View.Bodies[J].Mark;
+                        const auto R=J+1<Count?View.Bodies[J+1].Mark:NCB6::FMark();
+                        ServerStartFireFixed(CurrentFireMode,NextEventIndex,ClientTimestamp,
+                            FRotator::ZeroRotator,nullptr,uint8(J),
+                            FVector(float(L.Key)/32768.f,float(R.Key)/32768.f,ClientMoveTime/1024.f),
+                            NCB6::Transport,FVector(float(L.Age),float(R.Age),float(Period)));
+                    }
+                    if(NCFrameShot::Debug())UE_LOG(LogUTWeaponFix,Log,TEXT("[NCB6] SEND event=%d count=%d"),NextEventIndex,Count);
+                }
+            }
+#endif
             // Reserved negative timestamp except legacy -1. Never enqueue or retry an offer.
             ServerStartFireFixed(CurrentFireMode, NextEventIndex, ClientTimestamp,
                 ClientRot, ClientHitChar, ZOffset, ClientHeadOffset, -ClientMoveTime, ClientFireLoc);
@@ -4027,9 +4054,18 @@ void AUTWeaponFix::FireShot()
 		Super::FireShot();
         if (ServerFrame.bLogged && ServerFrame.Decision)
         {
+            if(NCFrameShot::Debug())
+                UE_LOG(LogUTWeaponFix,Log,TEXT("[NCB6] SHOT event=%d used=%d reason=%s count=%d cadence=%.1f move=%.3f spread=%.3f"),
+                    ServerFrame.Event,int(ServerFrame.Six.bUse),ServerFrame.Six.Why,int(ServerFrame.Decision->Offer.Batch.Count),
+                    float(ServerFrame.Decision->Offer.Batch.Cadence)*.1f, ServerFrame.Six.StampMs, ServerFrame.Six.SpanMs);
             AUTCharacter* Resolved = ServerFrame.Result.Get();
             if (NCFrameShot::Debug())
             {
+                const auto& Scene=ServerFrame.Six;
+                UE_LOG(LogUTWeaponFix,Log,TEXT("[NCB7] SHOT event=%d retried=%d priorReason=%s retry=%s excluded=%d kept=%d spreadIgnored=%d minClearance=%.3f"),
+                    ServerFrame.Event,int(Scene.bRetried),Scene.bRetried?Scene.Prior:Scene.Why,
+                    Scene.Retry,Scene.Excluded.Num(),Scene.Shapes.Num(),Scene.SpreadIgnored,
+                    Scene.MinClearance==BIG_NUMBER?-1.f:Scene.MinClearance);
                 const auto& O=ServerFrame.Order;
                 UE_LOG(LogUTWeaponFix,Warning,TEXT("[NCOrder] SHOT event=%d mode=%d applied=%d path=%s reason=%s target=%s blocker=%s age=%.6f ack=%.6f missing=%d checked=%d miss=%.5f mask=%d"),
                     ServerFrame.Event,O.Mode,int(ServerFrame.bView),O.Path,O.Reason,*GetNameSafe(O.Target.Get()),*GetNameSafe(O.Blocker.Get()),
@@ -4680,6 +4716,14 @@ void AUTWeaponFix::ServerStartFireFixed_Implementation(uint8 FireModeNum, int32 
     }
     NCFrameShot::FPacket Offer;
     NCFrameShot::FPeer* Peer = NCFrameShot::PeerFor(this,UTOwner);
+    if(ClientMoveTime==NCB6::Transport)
+    {
+        if(Peer && Peer->bSix && NCB6::Enabled() && NCFrameShot::Enabled() && NCFireAnchor::Mode()==1 &&
+           !ClientHitChar && UTOwner && UTOwner->GetWeapon()==this && IsDrawnViewRifle(this,FireModeNum) &&
+           !FixedRetryWeapons.Contains(this))
+            NCB6::Receive(*Peer,FireModeNum,InFireEventIndex,ClientTimestamp,ZOffset,ClientHeadOffset,ClientFireLoc);
+        return;
+    }
     if (ClientMoveTime < 0.f && ClientMoveTime != -1.f)
     {
         // Sidecar never fires, queues, increments an event, or consumes a move.
@@ -4699,11 +4743,13 @@ void AUTWeaponFix::ServerStartFireFixed_Implementation(uint8 FireModeNum, int32 
             Pending.bClaim = ClientHitChar != nullptr;
             Pending.Claim = ClientHitChar;
             Pending.Head = ClientHeadOffset;
+            NCB6::Pair(*Peer,Pending);
         }
         return;
     }
     if (Peer)
     {
+        Peer->Incoming=NCB6::FBatch();
         const auto Pending = Peer->Pending;
         Peer->Pending = NCFrameShot::FPacket();
         const float Age = GetWorld() ? GetWorld()->GetTimeSeconds()-Pending.At : -1.f;
@@ -5404,6 +5450,12 @@ void AUTWeaponFix::Tick(float DeltaTime)
         {
             NCFrameShot::Grant(this,UTOwner);
             ClientConfirmFireEvent(NCFrameShot::AdvertMode,NCFrameShot::Advert);
+            if(NCB6::Enabled())
+            {
+                NCB6::Watch(GetWorld());
+                if(auto* Peer6=NCFrameShot::PeerFor(this,UTOwner))Peer6->bSix=true;
+                ClientConfirmFireEvent(NCFrameShot::AdvertMode,NCB6::Advert);
+            }
         }
     }
 #if !UE_SERVER
@@ -6452,6 +6504,17 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
         }
     };
 
+    auto* SixScope=NCFrameShot::Trace;
+    const bool SixShot=Role==ROLE_Authority && SixScope && SixScope->Weapon==this &&
+        SixScope->Decision && !SixScope->bLogged && bClaimCapableMode && !bBoundedHistoricalShot &&
+        SixScope->Mode==CurrentFireMode && NCB6::Enabled();
+    if(SixShot)
+    {
+        SixScope->Six.Why=NCB6::Prepare(*SixScope,UTOwner,ReceivedHitScanHitChar,bTeammatesBlockHitscan,
+            GS,RenderAuthorityRTTMs*.001f,StartLocation,Hit.Location,TraceRadius);
+        SixScope->Six.Pad=FMath::Clamp(CVarHitscanSearchPadding.GetValueOnGameThread(),0.f,4.f);
+    }
+    const bool bSix=SixShot && SixScope->Six.bUse;
     for (FConstPawnIterator Iterator = GetWorld()->GetPawnIterator(); Iterator; ++Iterator)
     {
         AUTCharacter* Target = Cast<AUTCharacter>(*Iterator);
@@ -6461,6 +6524,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
             // Standard logic: Teammate checks, etc.
             if (bTeammatesBlockHitscan || !GS || !GS->OnSameTeam(UTOwner, Target))
             {
+                if (bSix && SixScope->Six.Excludes(Target)) continue;
                 if (bRenderAuthoritativeTargeting || bBoundedHistoricalShot)
                 {
                     int32 RenderOlderIndex = INDEX_NONE;
@@ -6559,10 +6623,21 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
                     ++NCFrameShot::Trace->BodiesRead;
                     ExtraHitPadding = 0.f;
                 }
-                ApplyHitscanSlidePosture(Target,
+                if (bSix)
+                {
+                    // Every non-excluded pawn must still have a resolved body. Historical
+                    // height already includes slide adjustment exactly once.
+                    const auto* Shape=SixScope->Six.Find(Target);
+                    if(!Shape) { SixScope->bIncomplete=true; continue; }
+                    TargetLocation=Shape->Center;
+                    CollisionHeight=Shape->Height;
+                    FrameRadius=Shape->Radius;
+                    ExtraHitPadding=(Target==ReceivedHitScanHitChar)?SixScope->Six.Pad:0.f;
+                }
+                else ApplyHitscanSlidePosture(Target,
                     ((TargetSampleTime > 0.f) && (Role == ROLE_Authority)) ? TargetSampleTime : 0.f,
                     TargetLocation, CollisionHeight);
-                float CollisionRadius = bVisualClaim ? FrameRadius : Target->GetCapsuleComponent()->GetScaledCapsuleRadius();
+                float CollisionRadius = (bVisualClaim || bSix) ? FrameRadius : Target->GetCapsuleComponent()->GetScaledCapsuleRadius();
                 const float TargetEffectiveRadius =
                     FMath::Min(CollisionRadius, CollisionHeight);
 
@@ -6625,7 +6700,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
                 const float TargetSelectionRadius = TargetEffectiveRadius +
                     TraceRadius + ExtraHitPadding;
                 float CandidateEntryDistance = BIG_NUMBER;
-                const bool bHasCandidateEntry = (bVisualClaim || bRenderAuthoritativeTargeting || bBoundedHistoricalShot) &&
+                const bool bHasCandidateEntry = (bVisualClaim || bSix || bRenderAuthoritativeTargeting || bBoundedHistoricalShot) &&
                     bHitTarget &&
                     RayCapsuleEntryDistance(TargetLocation, TargetAxisHalfLength,
                         TargetSelectionRadius, CandidateEntryDistance);
@@ -6635,9 +6710,9 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
                 // entry ordering so different postures/radii cannot let a
                 // farther surface beat a nearer one.
                 const bool bShouldSelectTarget = bHitTarget &&
-                    ((bVisualClaim || bRenderAuthoritativeTargeting || bBoundedHistoricalShot)
+                    ((bVisualClaim || bSix || bRenderAuthoritativeTargeting || bBoundedHistoricalShot)
                         ? (bHasCandidateEntry && CandidateEntryDistance < BestTargetEntryDistance &&
-                           (!bVisualClaim || !Hit.bBlockingHit || CandidateEntryDistance < PawnTraceLength))
+                           ((!bVisualClaim && !bSix) || !Hit.bBlockingHit || CandidateEntryDistance < PawnTraceLength))
                         : (!BestTarget || ((ClosestPoint - StartLocation).SizeSquared() <
                             (BestPoint - StartLocation).SizeSquared())));
                 if (bShouldSelectTarget)
@@ -6709,7 +6784,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
     int32 RateClaimOlder = INDEX_NONE, RateClaimNewer = INDEX_NONE;
 	// teammates don't block hitscan. ReceivedHitScanHitChar is fully client-controlled, so without this a client
 	// could name a teammate to force a near-graze body hit (FF-gated at damage, but it shouldn't be considered).
-	if (bClaimCapableMode && Role == ROLE_Authority &&
+	if (!bSix && bClaimCapableMode && Role == ROLE_Authority &&
         (!bBoundedHistoricalShot || HasContinuousRenderHistory(ReceivedHitScanHitChar,
             ActualPredictionTime + 0.045f, ActualPredictionTime, RateClaimOlder, RateClaimNewer)) &&
 		IsLiveHitscanTarget(ReceivedHitScanHitChar) &&
@@ -10186,6 +10261,15 @@ void AUTWeaponFix::ClientConfirmFireEvent_Implementation(uint8 FireModeNum, int3
     {
         NCFrameShot::Grant(this, UTOwner);
         if (NCFrameShot::Enabled()) NCFrameView::Start();
+        return;
+    }
+    if(FireModeNum==NCFrameShot::AdvertMode && InAuthorizedEventIndex==NCB6::Advert)
+    {
+        if(auto* Peer6=NCFrameShot::PeerFor(this,UTOwner))
+        {
+            Peer6->bSix=true;
+            if(NCFrameShot::Debug())UE_LOG(LogUTWeaponFix,Log,TEXT("[NCB6] PEER advertised=1"));
+        }
         return;
     }
     if (FireModeNum == 1 && Cast<AUTPlusWeap_RocketLauncher>(this)) return; // 329 volley receipts own charged rockets.

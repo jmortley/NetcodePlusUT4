@@ -21,6 +21,7 @@ namespace NCFrameShot
         int32 Event = INDEX_NONE;
         float Stamp = 0.f, ClientTime = 0.f, At = 0.f;
         bool bClaim = false;
+        NCB6::FBatch Batch;
     };
     struct FPeer
     {
@@ -29,6 +30,8 @@ namespace NCFrameShot
         TWeakObjectPtr<AController> Controller;
         TWeakObjectPtr<UNetConnection> Connection;
         FPacket Pending;
+        bool bSix=false;
+        NCB6::FBatch Incoming;
         bool bAvailable = false;
         bool Same(AUTCharacter* P) const
         {
@@ -95,6 +98,7 @@ namespace NCFrameShot
         bool bIncomplete = false, bBlocked = false;
         int32 BodiesRead = 0;
         FOrder Order;
+        NCB6::FScene Six;
         TWeakObjectPtr<AUTCharacter> Result;
         TWeakObjectPtr<AUTCharacter> Claim;
     };
