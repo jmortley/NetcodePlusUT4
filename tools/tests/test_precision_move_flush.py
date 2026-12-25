@@ -462,10 +462,28 @@ class PrecisionMoveFlushIntegrationTests(unittest.TestCase):
             self.assertIn(required, block)
         self.assertIn("CVarFlushMoveBeforePrecisionFire.GetValueOnGameThread() != 0", block)
         self.assertEqual(weapon.count("->FlushPendingMoveForShot()"), 1)
-        # The optional frame offer and the ordinary commit must both follow the flush.
-        self.assertEqual(client.count("ServerStartFireFixed("), 2)
-        self.assertLess(client.index("->FlushPendingMoveForShot()"),
-                        client.index("ServerStartFireFixed("))
+        # Timing records and the frame offer are optional. Only the ordinary
+        # shot belongs in the resend queue, even when the peer supports both.
+        frame = native_function(client, "if (LocalFrame.bView && !LocalFrame.bIncomplete")
+        negotiated = native_function(frame, "if(Peer6 && Peer6->bSix && NCB6::Enabled()")
+        send = "ServerStartFireFixed("
+        retry = "QueueResendStartFireFixed("
+        self.assertEqual(negotiated.count(send), 1)
+        self.assertIn("FRotator::ZeroRotator,nullptr,uint8(J)", "".join(negotiated.split()))
+        self.assertEqual(frame.count(send), 2)
+        self.assertIn("-ClientMoveTime,ClientFireLoc", "".join(frame.split()))
+        self.assertNotIn(retry, frame)
+        self.assertLess(client.index("->FlushPendingMoveForShot()"), client.index(frame))
+        outside = client.replace(frame, "", 1)
+        self.assertEqual(outside.count(send), 1)
+        self.assertEqual(client.count(retry), 1)
+        commit = client.index(send, client.index(frame) + len(frame))
+        self.assertLess(commit, client.index(retry))
+        shot_args = client[commit + len(send):].split(");", 1)[0]
+        retry_args = client.split(retry, 1)[1].split(");", 1)[0]
+        self.assertIn("WireRot,WireClaim,ZOffset,WireHead,ClientMoveTime,WireOrigin",
+                      "".join(shot_args.split()))
+        self.assertEqual(shot_args.split(), retry_args.split())
         for signature in ("void AUTWeaponFix::QueueResendStartFireFixed",
                           "void AUTWeaponFix::ResendServerStartFireFixed_Implementation"):
             self.assertNotIn("FlushPendingMoveForShot", native_function(weapon, signature))
