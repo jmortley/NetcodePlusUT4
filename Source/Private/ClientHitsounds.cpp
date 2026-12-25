@@ -16,6 +16,12 @@
 #include "TimerManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "Sound/SoundBase.h"
+#if !UE_SERVER && !WITH_EDITOR
+#include "AudioDevice.h"
+#include "Sound/SoundCue.h"
+#include "Sound/SoundNodeWavePlayer.h"
+#include "Sound/SoundWave.h"
+#endif
 #include "ARFilter.h"
 #include "AssetData.h"
 #include "AssetRegistryModule.h"
@@ -741,12 +747,71 @@ FNCPHitsoundPitch AClientHitsounds::ResolvePlayback(const FHitsound& Hitsound, i
 	return ResolvePlaybackFor(Hitsound, Damage, Config.Style);
 }
 
+#if !UE_SERVER && !WITH_EDITOR
+namespace
+{
+	// The catalog keeps the cue alive across travel, but the wave can have
+	// discarded its compressed data. UE 4.15 asserts in LoadDataIntoMemory
+	// if the pak is gone when the audio device first asks for those bytes.
+	bool CanReadHitsoundWave(USoundWave* Wave, FAudioDevice* Device)
+	{
+		if (!Wave || Wave->ResourceData || Wave->ResourceID != 0) return true;
+		const FName Format = Device->GetRuntimeFormat(Wave);
+		if (!Wave->CompressedFormatData.Contains(Format)) return true;
+
+		const FByteBulkData& Bulk = Wave->CompressedFormatData.GetFormat(Format);
+		if (Bulk.IsBulkDataLoaded()) return true;
+		const FString File = Bulk.GetFilename();
+		if (File.IsEmpty()) return true;
+
+		// Check the same virtual file UE will open. A cue resolving from
+		// memory or the asset registry does not establish that it is readable.
+		TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*File, FILEREAD_Silent));
+		if (Reader) return true;
+
+		static double NextWarning = 0.0;
+		const double Now = FPlatformTime::Seconds();
+		if (Now >= NextWarning)
+		{
+			UE_LOG(LogClientHitsounds, Warning, TEXT("Skipped unavailable hitsound wave %s (%s)"), *Wave->GetName(), *File);
+			NextWarning = Now + 5.0;
+		}
+		return false;
+	}
+
+	bool CanReadHitsoundNode(USoundNode* Node, FAudioDevice* Device)
+	{
+		if (!Node) return true;
+		if (USoundNodeWavePlayer* Player = Cast<USoundNodeWavePlayer>(Node))
+		{
+			return CanReadHitsoundWave(Player->GetSoundWave(), Device);
+		}
+		for (USoundNode* Child : Node->ChildNodes)
+		{
+			if (!CanReadHitsoundNode(Child, Device)) return false;
+		}
+		return true;
+	}
+}
+#endif
+
 void AClientHitsounds::PlayResolved(UObject* WorldContext, const FNCPHitsoundPitch& Resolved, float Volume)
 {
 	if (Resolved.Sound == nullptr || WorldContext == nullptr)
 	{
 		return;
 	}
+#if !UE_SERVER && !WITH_EDITOR
+	// Only drop this playback request. A later mount can restore the sound.
+	UWorld* World = WorldContext->GetWorld();
+	FAudioDevice* Device = World ? World->GetAudioDevice() : nullptr;
+	if (Device)
+	{
+		USoundCue* Cue = Cast<USoundCue>(Resolved.Sound);
+		if (Cue ? !CanReadHitsoundNode(Cue->FirstNode, Device)
+			: !CanReadHitsoundWave(Cast<USoundWave>(Resolved.Sound), Device)) return;
+	}
+#endif
 	// 2D, non-spatialised, fire-and-forget — the same call dc's player actors make.
 	UGameplayStatics::PlaySound2D(WorldContext, Resolved.Sound, Volume, Resolved.Pitch);
 }
