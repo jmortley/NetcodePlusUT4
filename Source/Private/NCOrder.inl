@@ -363,7 +363,7 @@ namespace NCFrameShot
             const float Dist=FVector::Dist(OnRay,OnAxis);
             O.Miss=Dist-(R+(bHead?0.f:O.TraceRadius));
             const float Pad=(!bHead && S.bClaim) ?
-                (bSix ? S.Six.Pad : FMath::Clamp(CVarHitscanSearchPadding.GetValueOnGameThread(),0.f,25.f)):0.f;
+                (bSix ? S.Six.Pad : FMath::Clamp(CVarHitscanSearchPadding.GetValueOnGameThread(),0.f,30.f)):0.f;
             if (!FMath::IsFinite(O.Miss) || O.Miss>=Pad)
             {
                 O.Reason=TEXT("miss");
