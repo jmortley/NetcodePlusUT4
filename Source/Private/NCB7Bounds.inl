@@ -80,6 +80,15 @@ struct FBounds
     }
 };
 
+// The lane proof must cover the largest padding the qualified body trace
+// can actually use. The server supplies the measured RTT in milliseconds.
+static constexpr float MaxBodyPad=12.f;
+static float ClaimedBodyPad(float ServerRTTMs, float SearchPad)
+{
+    const float Cap=(ServerRTTMs>0.f && ServerRTTMs<215.f) ? MaxBodyPad : 4.f;
+    return FMath::IsFinite(SearchPad) ? FMath::Clamp(SearchPad,0.f,Cap) : 0.f;
+}
+
 // A vertical strip contains every segment from either validated eye to
 // every possible point on the firing line (including the muzzle offset).
 // Project on its horizontal normal. A pawn must stay STRICTLY on one side
@@ -104,9 +113,8 @@ struct FLane
         Start=A; NX=-double(D.Y)/Length; NY=double(D.X)/Length;
         Lo=FMath::Min(0.,FMath::Min(Project(B),FMath::Min(Project(E),Project(SE))));
         Hi=FMath::Max(0.,FMath::Max(Project(B),FMath::Max(Project(E),Project(SE))));
-        // 128: model envelope. 96: one whole extra movement step. 4: max
-        // qualified body pad. 2: movement quantization and entry rounding.
-        Pad=128.f+96.f+4.f+2.f+Trace;
+        // Model envelope, one movement step, body pad, quantization, trace.
+        Pad=128.f+96.f+MaxBodyPad+2.f+Trace;
         bValid=FMath::IsFinite(Pad);
     }
 };

@@ -5,6 +5,34 @@ static float NCFrameHeadRadius(AUTPlusSniper* W, AUTCharacter* P, bool bSlide)
     return P->HeadRadius*P->HeadScale*(bSlide ? W->RunningHeadshotScale : W->GetHeadshotScale(P));
 }
 
+// Retry a marginal miss only for a confirmed + rifle head claim. The body
+// epoch, weapon radius and shot ray are server-owned. Do not use the world
+// location from the client or let a body-only shot request a bonus.
+static bool NCAdjustedRifleHead(const NCFrameShot::FScope& S, AUTPlusSniper* W,
+    AUTCharacter* Target, const NCFrameShot::FOrderBody& Body, const FVector& From,
+    const FVector& Direction, float Radius, FVector& Center)
+{
+    if (!W || !S.bClaim || S.Claim.Get()!=Target) return false;
+    if (S.bView && (!S.Decision->Offer.bClaim || S.Decision->Offer.Claim.Get()!=Target))
+        return false;
+    static const FName SniperName(TEXT("UTNPSniper_C"));
+    static const FName LightningName(TEXT("UTNPLightningGun_C"));
+    const FName WeaponName=W->GetClass()->GetFName();
+    if (WeaponName!=SniperName && WeaponName!=LightningName) return false;
+    // Never read a rejected offer. The ordinary path retains the server
+    // eyes and requires its own head report on the accepted body claim.
+    const FVector Off=S.bView ? S.Decision->Offer.Head : S.Decision->OrdinaryHead;
+    if (Off.IsZero() || Off.ContainsNaN() || FMath::Abs(Off.X)>22.f ||
+        FMath::Abs(Off.Y)>22.f || Off.Z<Body.Height-45.f || Off.Z>Body.Height-5.f)
+        return false;
+    const FVector Seen=Body.Center+Off;
+    const float Along=FVector::DotProduct(Seen-From,Direction);
+    if (Along<=0.f || FVector::DistSquared(Seen,From+Along*Direction)>=Radius*Radius)
+        return false;
+    Center+=(Seen-Center).GetClampedToMaxSize(4.f);
+    return !Center.ContainsNaN();
+}
+
 // A bonus never changes the selected actor or the body result. A separate
 // ordered slide contact must first win the depth test in NCFrameSlideContact.
 bool NCFrameValidateUpgrade(AUTWeaponFix* W, AUTCharacter* Target, bool bCandidate,
@@ -21,7 +49,7 @@ bool NCFrameValidateUpgrade(AUTWeaponFix* W, AUTCharacter* Target, bool bCandida
     const bool bTrySlide=bFive && bSecondary && !bCandidate && SlideEntry;
     AUTCharacter* Shooter=W ? W->GetUTOwner() : nullptr;
     AUTCharacter* Blocker=nullptr;
-    float Miss=99999.f, Half=0.f;
+    float Miss=99999.f, Half=0.f, Shift=0.f;
     int32 Checked=0, Skipped=0;
     bool bStill=false, bMoving=false, bSlide=false;
     auto Finish = [&](bool bAllow, const TCHAR* Reason)
@@ -29,10 +57,10 @@ bool NCFrameValidateUpgrade(AUTWeaponFix* W, AUTCharacter* Target, bool bCandida
         if (NCFrameShot::Debug())
         {
             UE_LOG(LogUTWeaponFix,Warning,
-                TEXT("[NCUpgrade] SHOT event=%d mode=%d applied=%d stage=%s candidate=%d allow=%d reason=%s target=%s blocker=%s age=%.6f radius=%.5f miss=%.5f hh=%.5f still=%d moving=%d checked=%d skipped=%d"),
+                TEXT("[NCUpgrade] SHOT event=%d mode=%d applied=%d stage=%s candidate=%d allow=%d reason=%s target=%s blocker=%s age=%.6f radius=%.5f miss=%.5f hh=%.5f still=%d moving=%d checked=%d skipped=%d shift=%.5f"),
                 S->Event,O.Mode,int32(S->bView),bSecondary?TEXT("secondary"):TEXT("bonus"),
                 int32(bCandidate),int32(bAllow),Reason,*GetNameSafe(Target),*GetNameSafe(Blocker),
-                O.Age*1000.f,Radius,Miss,Half,int32(bStill),int32(bMoving),Checked,Skipped);
+                O.Age*1000.f,Radius,Miss,Half,int32(bStill),int32(bMoving),Checked,Skipped,Shift);
             if (bTrySlide)
             {
                 UE_LOG(LogUTWeaponFix,Warning,
@@ -76,12 +104,22 @@ bool NCFrameValidateUpgrade(AUTWeaponFix* W, AUTCharacter* Target, bool bCandida
     Half=Body.Height;
     if (bTrySlide && !bSlide) return Finish(false,TEXT("not_slide"));
     // One posture correction, shared with the B4 secondary head search.
-    const FVector Center=HeadCenter4(Target,O.Age,Body);
+    FVector Center=HeadCenter4(Target,O.Age,Body);
     if (Center.ContainsNaN()) return Finish(false,TEXT("center"));
     const FVector Direction=(O.To-O.From).GetSafeNormal();
     if (Direction.IsNearlyZero()) return Finish(false,TEXT("ray"));
-    const float Along=FVector::DotProduct(Center-O.From,Direction);
-    const float Dist2=FVector::DistSquared(Center,O.From+Along*Direction);
+    float Along=FVector::DotProduct(Center-O.From,Direction);
+    float Dist2=FVector::DistSquared(Center,O.From+Along*Direction);
+    if (bFive && !bSecondary && !bSlide && Dist2>=Radius*Radius)
+    {
+        const FVector Original=Center;
+        if (NCAdjustedRifleHead(*S,Sniper,Target,Body,O.From,Direction,Radius,Center))
+        {
+            Shift=FVector::Dist(Center,Original);
+            Along=FVector::DotProduct(Center-O.From,Direction);
+            Dist2=FVector::DistSquared(Center,O.From+Along*Direction);
+        }
+    }
     Miss=FMath::Sqrt(Dist2)-Radius;
     if (!FMath::IsFinite(Miss) || Miss>=0.f) return Finish(false,TEXT("miss"));
     const float Back=FMath::Sqrt(FMath::Max(0.f,Radius*Radius-Dist2));

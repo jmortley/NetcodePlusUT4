@@ -4715,6 +4715,7 @@ void AUTWeaponFix::ServerStartFireFixed_Implementation(uint8 FireModeNum, int32 
         return;
     }
     NCFrameShot::FPacket Offer;
+    bool bOrdinaryWithoutFrame = false;
     NCFrameShot::FPeer* Peer = NCFrameShot::PeerFor(this,UTOwner);
     if(ClientMoveTime==NCB6::Transport)
     {
@@ -4751,6 +4752,7 @@ void AUTWeaponFix::ServerStartFireFixed_Implementation(uint8 FireModeNum, int32 
     {
         Peer->Incoming=NCB6::FBatch();
         const auto Pending = Peer->Pending;
+        bOrdinaryWithoutFrame = Pending.Event == INDEX_NONE;
         Peer->Pending = NCFrameShot::FPacket();
         const float Age = GetWorld() ? GetWorld()->GetTimeSeconds()-Pending.At : -1.f;
         if (Pending.Event == InFireEventIndex && Pending.Mode == FireModeNum &&
@@ -4976,6 +4978,9 @@ void AUTWeaponFix::ServerStartFireFixed_Implementation(uint8 FireModeNum, int32 
         NewContext.WaitingState = CurrentState;
         NewContext.bAcceptedViaRetry = FixedRetryWeapons.Contains(this);
         if (Offer.Event != INDEX_NONE) NewContext.Frame.Reason = TEXT("ineligible");
+        else if (bOrdinaryWithoutFrame && NewContext.bDispatchReady && !NewContext.bAcceptedViaRetry &&
+            !bQueuedDeferredCharged && ClientHitChar && NCFrameShot::Enabled() && NCFireAnchor::Mode()==1)
+            NewContext.Frame.OrdinaryHead = ClientHeadOffset;
         const AUTPlayerController* AnchorPC = UTOwner ? Cast<AUTPlayerController>(UTOwner->Controller) : nullptr;
         float AnchorRTT = 0.f;
         if (bRequestedTransactional && AnchorPC && !AnchorPC->IsLocalController()
@@ -6512,7 +6517,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
     {
         SixScope->Six.Why=NCB6::Prepare(*SixScope,UTOwner,ReceivedHitScanHitChar,bTeammatesBlockHitscan,
             GS,RenderAuthorityRTTMs*.001f,StartLocation,Hit.Location,TraceRadius);
-        SixScope->Six.Pad=FMath::Clamp(CVarHitscanSearchPadding.GetValueOnGameThread(),0.f,4.f);
+        SixScope->Six.Pad=NCB6::ClaimedBodyPad(RenderAuthorityRTTMs,CVarHitscanSearchPadding.GetValueOnGameThread());
     }
     const bool bSix=SixShot && SixScope->Six.bUse;
     for (FConstPawnIterator Iterator = GetWorld()->GetPawnIterator(); Iterator; ++Iterator)

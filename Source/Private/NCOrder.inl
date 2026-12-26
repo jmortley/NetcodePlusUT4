@@ -155,7 +155,7 @@ namespace NCFrameShot
         auto Reject=[&](){ if (Log) ++Log->GapRejected; return false; };
         const float Gap=Now-L.Time;
         auto* Move=P->UTCharacterMovement;
-        if (!FMath::IsFinite(Gap) || Gap<=0.f || Gap>.050f || L.bTeleported ||
+        if (!FMath::IsFinite(Gap) || Gap<=0.f || L.bTeleported ||
             Move->bJustTeleported || MovementBaseUtility::UseRelativeLocation(P->GetMovementBase()) ||
             Q.Num()<1 || Q.Last().Time!=L.Time || Q.Last().bTeleported) return Reject();
         const float Half=P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
@@ -163,6 +163,28 @@ namespace NCFrameShot
         const bool Sliding=Q.Last().bFloorSliding;
         if (!FMath::IsFinite(Half) || !FMath::IsFinite(R) || R<=0.f || Half<R ||
             Q.Last().HalfHeight!=Half || Sliding!=bool(Move->bIsFloorSliding)) return Reject();
+        // A slow or paused client may leave a hole AFTER the newest move.
+        // Hold an established, motionless pawn on static ground. Use the
+        // same proof for targets and blockers, so an idle bystander still
+        // blocks on the ray and cannot veto a headshot across the map.
+        if (Gap>.050f)
+        {
+            if (Sliding || !Move->IsMovingOnGround() || Q.Num()<2) return Reject();
+            if (!L.Velocity.IsZero()) return Reject();
+            // Batched moves can share a server tick. Require two distinct
+            // ticks and verify every intervening sample, including posture.
+            for (int32 Back=2; ; ++Back)
+            {
+                if (Back>H.Num() || Back>Q.Num()) return Reject();
+                const auto& Prev=H[H.Num()-Back];
+                const auto& Pose=Q[Q.Num()-Back];
+                if (!FMath::IsFinite(Prev.Time) || Prev.Time>L.Time ||
+                    Prev.bTeleported || Pose.Time!=Prev.Time || Pose.bTeleported ||
+                    Pose.bFloorSliding || Pose.HalfHeight!=Half ||
+                    !Prev.Velocity.IsZero() || !(Prev.Position==L.Position)) return Reject();
+                if (Prev.Time<L.Time) break;
+            }
+        }
         if (Sliding)
         {
             // Same uninterrupted slide on both clocks. The movement clock can

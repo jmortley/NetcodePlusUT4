@@ -64,6 +64,8 @@ namespace NCFrameShot
     struct FDecision
     {
         FPacket Offer;
+        // Set only for an immediate ordinary shot with no pending frame.
+        FVector OrdinaryHead = FVector::ZeroVector;
         FVector ServerEye = FVector::ZeroVector;
         FVector Eye = FVector::ZeroVector;
         FVector Start = FVector::ZeroVector;
