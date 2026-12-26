@@ -244,18 +244,6 @@ EInputMode::Type AElimPlusHUD::GetInputMode_Implementation() const
 	return Super::GetInputMode_Implementation();
 }
 
-void AElimPlusHUD::NotifyMatchStateChange()
-{
-	Super::NotifyMatchStateChange();
-
-	// (Pre-match team preview is rendered by DrawPreMatchTeamPreview() each
-	// frame from DrawHUD; no per-state-change setup needed here.)
-
-	// Post-match screenshot moved to DrawHUD (NCPlusHUDDrawCall::ServicePostMatchScreenshot) — the old
-	// "match-ended + 1.5s" timer fired DURING the instant replay (captured the replay/win-banner, not the
-	// final scoreboard). The shared helper waits for the replay demo to finish.
-}
-
 void AElimPlusHUD::GetPlayerListForIcons(TArray<AUTPlayerState*>& SortedPlayers)
 {
 	AUTGameState* GS = GetWorld()->GetGameState<AUTGameState>();
@@ -617,7 +605,16 @@ struct FElimPlusRoundView
 	TSet<TWeakObjectPtr<AUTCharacter>> Outgoing;
 	bool bHolding = false;
 	bool bHadCharacterView = false;
-	bool bSawInProgress = false;
+	double LiveDeadline = 0.0;
+
+	void NoteLiveRound(double Now)
+	{
+		// Never extend the handoff on a repeated match notification.
+		if (LiveDeadline == 0.0)
+		{
+			LiveDeadline = Now + 2.0;
+		}
+	}
 
 	explicit FElimPlusRoundView(UWorld* World)
 	{
@@ -686,6 +683,23 @@ struct FElimPlusRoundView
 };
 #endif
 
+void AElimPlusHUD::NotifyMatchStateChange()
+{
+	Super::NotifyMatchStateChange();
+#if !UE_SERVER
+	// Replication can advance while the window is minimized and PostRender is idle.
+	if (RoundView.IsValid())
+	{
+		UWorld* World = GetWorld();
+		AUTGameState* GS = World ? World->GetGameState<AUTGameState>() : nullptr;
+		if (GS && GS->GetMatchState() == MatchState::InProgress)
+		{
+			RoundView->NoteLiveRound(FPlatformTime::Seconds());
+		}
+	}
+#endif
+}
+
 void AElimPlusHUD::PostRender()
 {
 	Super::PostRender();
@@ -704,9 +718,21 @@ void AElimPlusHUD::PostRender()
 		RoundView.Reset();
 		return;
 	}
+	if (!bCooldown)
+	{
+		// A failed spawn or immediate death may never supply a first-person view.
+		// Arm here too if the HUD missed the replicated transition.
+		const double Now = FPlatformTime::Seconds();
+		RoundView->NoteLiveRound(Now);
+		if (Now >= RoundView->LiveDeadline)
+		{
+			RoundView.Reset();
+			return;
+		}
+	}
 	if (!Canvas || !Canvas->Canvas || !Canvas->SceneView) return;
 
-	if (!RoundView.IsValid() || (bCooldown && RoundView->bSawInProgress))
+	if (!RoundView.IsValid() || (bCooldown && RoundView->LiveDeadline > 0.0))
 	{
 		RoundView = MakeShareable(new FElimPlusRoundView(World));
 	}
@@ -715,7 +741,6 @@ void AElimPlusHUD::PostRender()
 	const AActor* Viewed = Canvas->SceneView->ViewActor;
 	if (!bCooldown)
 	{
-		View.bSawInProgress = true;
 		// GetViewTarget() on AUTPlayerController can return the pawn before
 		// the camera manager has left its fallback. Require both to agree.
 		if (Own && !View.Outgoing.Contains(Own) && Viewed == Own && UTPlayerOwner->PlayerCameraManager
