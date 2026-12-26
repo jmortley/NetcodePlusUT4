@@ -325,7 +325,7 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 	// This calls UTWeaponFix::HitScanTrace, which now handles the detailed rewinding
 	HitScanTrace(SpawnLocation, EndTrace, InstantHitInfo[CurrentFireMode].TraceHalfSize, Hit, PredictionTime);
 	extern bool NCFrameValidateUpgrade(AUTWeaponFix*, AUTCharacter*, bool, float, bool, FVector*);
-	extern FVector NCFrameHeadBody(AUTWeaponFix*, AUTCharacter*, float);
+	extern FVector NCFrameHeadBody(AUTWeaponFix*, AUTCharacter*, float, float&);
 	extern bool NCFrameSlideContact(AUTPlusSniper*, AUTCharacter*, AUTCharacter*&, FVector&);
 	AUTCharacter* VerifiedSlideHead = nullptr;
 	AUTCharacter* Primary = Cast<AUTCharacter>(Hit.Actor.Get());
@@ -550,12 +550,13 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 				const float kHeadBandLow  = CVarHeadBandLow.GetValueOnGameThread();   // centre within top [High..Low]u of capsule
 				const float kHeadBandHigh = CVarHeadBandHigh.GetValueOnGameThread();
 				const float kHeadBandXY   = CVarHeadBandXY.GetValueOnGameThread();    // ~head radius off the capsule axis
-				const float HH = C->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+				float HH = C->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+				const FVector BodyCentre = NCFrameHeadBody(this, C, PredictionTime, HH);
 				FVector Off = ReceivedHeadOffset;
 				Off.Z = FMath::Clamp(Off.Z, HH - kHeadBandLow, HH - kHeadBandHigh);
 				Off.X = FMath::Clamp(Off.X, -kHeadBandXY, kHeadBandXY);
 				Off.Y = FMath::Clamp(Off.Y, -kHeadBandXY, kHeadBandXY);
-				const FVector HeadCentre = NCFrameHeadBody(this, C, PredictionTime) + Off;
+				const FVector HeadCentre = BodyCentre + Off;
 				// High-ping slack: the rewound capsule can reconstruct ~(target speed x rewind time)
 				// off from where the client saw the head; widen the sphere by that much so an honest
 				// headshot regs, velocity-gated (stationary -> 0, so a still target can't upgrade a

@@ -86,6 +86,9 @@ namespace NCFrameShot
         float Age=0.f, Ack=0.f, Miss=99999.f, TraceRadius=0.f;
         FVector From=FVector::ZeroVector, To=FVector::ZeroVector;
         TWeakObjectPtr<AUTCharacter> Target, Blocker;
+        // Only the directly struck practice dummy can use this head-only limit.
+        TWeakObjectPtr<AUTCharacter> WarmupContact;
+        float WarmupHeadRange=0.f;
         const TCHAR* Path=TEXT("none");
         const TCHAR* Reason=TEXT("ordinary");
     };

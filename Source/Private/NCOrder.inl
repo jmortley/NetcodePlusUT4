@@ -121,6 +121,38 @@ namespace NCFrameShot
         return false;
     }
 
+    // ElimPlus places unpossessed UTCharacter targets at player starts during
+    // warmup. They have a fixed-size capsule and no TeamArena posture stream.
+    // Keep them in the same depth/cover tests as the players they can obscure.
+    static bool ReadWarmupDummy(AUTCharacter* P,float Age,FOrderBody& B)
+    {
+        if (!P || P->PlayerState || P->GetController() || !P->GetWorld() ||
+            !FMath::IsFinite(Age) || Age<=0.f || Age>.25f) return false;
+        static const FName DummyClass(TEXT("ElimWarmUpDummy_C"));
+        static const FName DummyPackage(TEXT("/Game/Blueprints/UT+/UT+/UTPlusNew/ElimWarmUpDummy"));
+        if (P->GetClass()->GetFName()!=DummyClass ||
+            P->GetClass()->GetOutermost()->GetFName()!=DummyPackage) return false;
+        const auto* GS=P->GetWorld()->GetGameState<AUTGameState>();
+        const auto* Cap=P->GetCapsuleComponent();
+        if (!GS || GS->GetMatchState()!=MatchState::WaitingToStart ||
+            !Cap || !P->UTCharacterMovement || P->IsRagdoll() || P->bIsCrouched ||
+            P->UTCharacterMovement->bIsFloorSliding ||
+            MovementBaseUtility::UseRelativeLocation(P->GetMovementBase())) return false;
+        const float R=Cap->GetScaledCapsuleRadius(), H=Cap->GetScaledCapsuleHalfHeight();
+        if (!FMath::IsFinite(R) || !FMath::IsFinite(H) || R<=0.f || H<R) return false;
+        // Match UT's native primary trace. Use movement history for knockback.
+        // Without a continuous bracket, accept only an unchanged live pose.
+        const FVector Here=P->GetActorLocation();
+        const FVector Center=P->GetRewindLocation(Age);
+        if (Here.ContainsNaN() || Center.ContainsNaN()) return false;
+        if (!OrderBracket(P,Age) && !Center.Equals(Here,.1f)) return false;
+        B.Pawn=P;
+        B.Center=Center;
+        B.Radius=R;
+        B.Height=H;
+        return true;
+    }
+
     // B5. Between batches the authoritative transform can remain unchanged
     // despite nonzero velocity. Never integrate that velocity for damage.
     static bool ReadBody5(AUTCharacter* P,float Age,FOrderBody& B,bool& bStill,bool& bMoving,
@@ -129,6 +161,7 @@ namespace NCFrameShot
         bStill=bMoving=false;
         if (bSlide) *bSlide=false;
         if (P && P->GetCapsuleComponent() && ReadBody(P,Age,B,bSlide)) return true;
+        if (P && !P->PlayerState && ReadWarmupDummy(P,Age,B)) return true;
         if (Log) { if (bTarget) ++Log->MissingTarget; else ++Log->MissingOther; }
         const auto* T=Cast<ATeamArenaCharacter>(P);
         if (!T || !P->GetWorld() || !P->GetCapsuleComponent() || !P->UTCharacterMovement ||

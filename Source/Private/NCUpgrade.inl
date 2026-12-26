@@ -25,16 +25,39 @@ static bool NCAdjustedRifleHead(const NCFrameShot::FScope& S, AUTPlusSniper* W,
     if (!FMath::IsFinite(Limit) || Limit<=0.f) return false;
     // Never read a rejected offer. The ordinary path retains the server
     // eyes and requires its own head report on the accepted body claim.
-    const FVector Off=S.bView ? S.Decision->Offer.Head : S.Decision->OrdinaryHead;
+    FVector Off=S.bView ? S.Decision->Offer.Head : S.Decision->OrdinaryHead;
     float Low, High, XY;
     if (!NCGetHeadCorrectionBand(Low,High,XY) || Off.IsZero() || Off.ContainsNaN() ||
-        FMath::Abs(Off.X)>XY || FMath::Abs(Off.Y)>XY || Off.Z<Body.Height-Low || Off.Z>Body.Height-High)
+        Off.Z<Body.Height-Low || Off.Z>Body.Height-High)
         return false;
+    if (FMath::Abs(Off.X)>XY || FMath::Abs(Off.Y)>XY)
+    {
+        // Running animation can put the visible bone beyond the first
+        // check's lateral clamp. Only a verified frame on a standing runner
+        // may reuse that clamp. Never relax a hub's tighter band or use the
+        // out-of-band point as the position of the head.
+        if (!S.bView || XY<22.f || !Target->UTCharacterMovement || Target->bIsCrouched ||
+            !Target->UTCharacterMovement->IsMovingOnGround() ||
+            FMath::Abs(Body.Height-Target->GetCapsuleComponent()->GetScaledCapsuleHalfHeight())>1.f ||
+            Target->UTCharacterMovement->bIsFloorSliding || Target->UTCharacterMovement->bJustTeleported ||
+            MovementBaseUtility::UseRelativeLocation(Target->GetMovementBase()) ||
+            !NCFrameShot::OrderBracket(Target,S.Order.Age) ||
+            FMath::Abs(Off.X)>36.f || FMath::Abs(Off.Y)>36.f ||
+            Off.SizeSquared2D()>Body.Radius*Body.Radius) return false;
+        const FVector V=Target->GetVelocity();
+        if (V.ContainsNaN() || V.SizeSquared2D()<400.f*400.f || FMath::Abs(V.Z)>1.f) return false;
+        Off.X=FMath::Clamp(Off.X,-XY,XY);
+        Off.Y=FMath::Clamp(Off.Y,-XY,XY);
+    }
     const FVector Seen=Body.Center+Off;
     const float Along=FVector::DotProduct(Seen-From,Direction);
     if (Along<=0.f || FVector::DistSquared(Seen,From+Along*Direction)>=Radius*Radius)
         return false;
-    Center+=(Seen-Center).GetClampedToMaxSize(FMath::Min(Limit,6.f));
+    FVector Delta=Seen-Center;
+    // A displacement along the ray changes contact depth without improving
+    // alignment. Leave depth alone for a confirmed frame.
+    if (S.bView) Delta-=Direction*FVector::DotProduct(Delta,Direction);
+    Center+=Delta.GetClampedToMaxSize(FMath::Min(Limit,6.f));
     return !Center.ContainsNaN();
 }
 
@@ -129,7 +152,9 @@ bool NCFrameValidateUpgrade(AUTWeaponFix* W, AUTCharacter* Target, bool bCandida
     if (!FMath::IsFinite(Miss) || Miss>=0.f) return Finish(false,TEXT("miss"));
     const float Back=FMath::Sqrt(FMath::Max(0.f,Radius*Radius-Dist2));
     const float First=FMath::Max(0.f,Along-Back);
-    if (Along+Back<0.f || First>FVector::Dist(O.From,O.To)) return Finish(false,TEXT("range"));
+    const float Limit=bFive && !bSecondary && O.WarmupContact.Get()==Target
+        ? O.WarmupHeadRange : FVector::Dist(O.From,O.To);
+    if (!FMath::IsFinite(Limit) || Along+Back<0.f || First>Limit) return Finish(false,TEXT("range"));
     if (bTrySlide && (First<=0.f || First>=FVector::Dist(O.From,O.To)))
         return Finish(false,TEXT("contact"));
     const FVector Entry=O.From+First*Direction;

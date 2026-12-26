@@ -10,6 +10,7 @@ namespace NCB6
         uint32 Key=0;
         FVector Loc=FVector::ZeroVector,Vel=FVector::ZeroVector;
         float Radius=0.f,Height=0.f,Slide=0.f;
+        bool bGround=false;
         TArray<TWeakObjectPtr<UNetConnection>,TInlineAllocator<10>> Sent;
     };
     struct FTrack
@@ -100,6 +101,13 @@ namespace NCB6
             X.Key=K; X.Time=Now; X.Loc=Loc; X.Vel=Packed(R.LinearVelocity);
             X.Radius=Cap->GetScaledCapsuleRadius(); X.Height=Cap->GetScaledCapsuleHalfHeight();
             X.Slide=P->UTCharacterMovement->bIsFloorSliding ? P->SlideTargetHeight : X.Height;
+            // A simulated proxy walks between corrections only with a usable
+            // floor. A server-only base cannot be resolved by the client.
+            // Record this at replication, never infer it from the shot ray.
+            const auto* Base=P->GetMovementBase();
+            X.bGround=bPose && X.Vel.Z==0.f && P->UTCharacterMovement->IsMovingOnGround() &&
+                P->UTCharacterMovement->CurrentFloor.IsWalkableFloor() &&
+                Base && Base->Mobility==EComponentMobility::Static && Base->IsFullNameStableForNetworking();
             if(!Changed)continue;
             for(UNetConnection* C:Driver->ClientConnections)
             {
@@ -213,6 +221,9 @@ namespace NCB6
             }
         }
         if(Pick<0)return Failure;
+        // A stale moving anchor cannot establish continued walking.
+        if(H.Get(Pick).bGround && !H.Get(Pick).Vel.IsZero() && B.Marks[Mark].Age>60)
+            return TEXT("ground_gap");
         if(Consumed&(1u<<Mark))return TEXT("reuse");
         Consumed|=1u<<Mark;
         const int32 Count=FMath::CeilToInt(float(.320/Step));
@@ -220,6 +231,7 @@ namespace NCB6
         int32 Back=H.Num-1;
         FVector Model=FVector::ZeroVector,Position=FVector::ZeroVector;
         float Vertical=0.f;
+        float GroundTime=0.f;
         uint32 Previous=0;
         const float Dt=float(Step);
         for(int32 L=Count;L>=0;--L)
@@ -231,6 +243,7 @@ namespace NCB6
             {
                 Position=X.Loc;
                 Vertical=X.Vel.Z;
+                GroundTime=0.f;
                 if(!Previous) Model=Position;
                 Previous=X.Key;
             }
@@ -243,7 +256,21 @@ namespace NCB6
                 Model+=Move;
                 Position+=Move;
             }
-            else Model.Z=Position.Z;
+            else
+            {
+                // UT simulates movement before presenting the smoothed mesh.
+                // Reset on each new packet, retain the mesh smoothing error,
+                // and bound old intervals even when a packet was skipped.
+                if(X.bGround && GroundTime<.060f && !X.Vel.IsZero())
+                {
+                    const float Slice=FMath::Min(Dt,.060f-GroundTime);
+                    const FVector Move(X.Vel.X*Slice,X.Vel.Y*Slice,0.f);
+                    Model+=Move;
+                    Position+=Move;
+                    GroundTime+=Slice;
+                }
+                Model.Z=Position.Z;
+            }
         }
         const auto& Body=H.Get(Pick);
         // Movement tokens deliberately omit posture. Do not reuse a capsule
@@ -251,7 +278,8 @@ namespace NCB6
         for(int32 J=Pick-1;J>=0 && H.Get(J).Key==Body.Key;--J)
         {
             const auto& Other=H.Get(J);
-            if(Other.Radius!=Body.Radius || Other.Height!=Body.Height || Other.Slide!=Body.Slide)
+            if(Other.Radius!=Body.Radius || Other.Height!=Body.Height || Other.Slide!=Body.Slide ||
+               (Other.bGround!=Body.bGround && !Body.Vel.IsZero()))
                 return TEXT("stance");
         }
         if(B.Marks[Mark].Age<121)Out.SampleMs=float((Now-End)*1000.);
@@ -259,6 +287,18 @@ namespace NCB6
         if(Model.ContainsNaN() || FVector::DistSquared(Model,Body.Loc)>FMath::Square(128.f) ||
            !FMath::IsFinite(Body.Slide) || !FMath::IsFinite(Body.Height) || !FMath::IsFinite(Body.Radius) ||
            Body.Slide<=0.f || Body.Height<=0.f || Body.Radius<=0.f) return TEXT("envelope");
+        // Eye traces alone cannot prove the pawn could round a corner.
+        // Abandon the entire B6 scene on a blocked walk, before selecting
+        // a hit. Other players have historical contacts of their own.
+        if(Body.bGround && !Body.Vel.IsZero() && FVector::DistSquared(Body.Loc,Model)>.01f)
+        {
+            FCollisionQueryParams Query(NAME_None,false,P);
+            FCollisionResponseParams Response;
+            Response.CollisionResponse.SetResponse(ECC_Pawn,ECR_Ignore);
+            if(!P->GetWorld() || P->GetWorld()->SweepTestByChannel(Body.Loc,Model,FQuat::Identity,ECC_Pawn,
+                FCollisionShape::MakeCapsule(Body.Radius,Body.Height),Query,Response))
+                return TEXT("ground_blocked");
+        }
         Out.Pawn=P;
         Out.Center=Model+FVector(0.f,0.f,Body.Slide-Body.Height);
         Out.Height=Body.Slide;

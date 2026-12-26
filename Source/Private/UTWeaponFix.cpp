@@ -931,14 +931,31 @@ static bool NCFrameLiftSample(AUTWeaponFix* W,AUTCharacter* P,float Age,FVector&
         NCFrameShot::ServerGap(P,Age,Center);
 }
 
-FVector NCFrameHeadBody(AUTWeaponFix* W,AUTCharacter* P,float Age)
+extern bool NCGetHeadCorrectionBand(float&,float&,float&);
+#include "NCOrder.inl"
+
+FVector NCFrameHeadBody(AUTWeaponFix* W,AUTCharacter* P,float Age,float& Half)
 {
+    // The first primary head test used half-RTT while the final test and
+    // blockers used the validated frame age. Use the same historical body.
+    const auto* S=NCFrameShot::Trace;
+    if (S && S->Weapon==W && S->Decision && S->bView && S->bLogged && !S->bBlocked &&
+        !S->Six.bUse && S->Order.Mode==5 && S->Order.bClock && S->bClaim &&
+        S->Claim.Get()==P && S->Result.Get()==P && S->Decision->Offer.bClaim &&
+        S->Decision->Offer.Claim.Get()==P && !S->Decision->Offer.Head.IsZero())
+    {
+        NCFrameShot::FOrderBody Body;
+        bool Still=false,Moving=false,Slide=false;
+        if (NCFrameShot::ReadBody5(P,S->Order.Age,Body,Still,Moving,nullptr,false,&Slide) && !Slide)
+        {
+            Half=Body.Height;
+            return Body.Center;
+        }
+    }
     FVector Center;
     return NCFrameLiftSample(W,P,Age,Center) ? Center : P->GetRewindLocation(Age);
 }
 
-extern bool NCGetHeadCorrectionBand(float&,float&,float&);
-#include "NCOrder.inl"
 #include "NCUpgrade.inl"
 
 static bool ShotIntersectsRenderedCapsule(
@@ -7291,6 +7308,26 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
             O.To=Hit.Location;
             O.TraceRadius=TraceRadius;
             O.Reason=TEXT("no_target");
+            // The practice dummy can itself block WEAPONNOCHARACTER before
+            // the ray enters its head. Keep the original trace for all picks.
+            // Bound this dummy's bonus by the next obstruction or weapon range.
+            if (O.Mode==5 && O.bClock && !Observed->Six.bUse && TraceRadius==0.f &&
+                Hit.bBlockingHit && !Hit.bStartPenetrating && !bLastUnclaimedRenderDemoted &&
+                (!BestTarget || BestTarget==Hit.GetActor()) && IsA<AUTPlusSniper>())
+            {
+                AUTCharacter* Contact=Cast<AUTCharacter>(Hit.GetActor());
+                NCFrameShot::FOrderBody Dummy;
+                if (Contact && NCFrameShot::ReadWarmupDummy(Contact,O.Age,Dummy))
+                {
+                    FCollisionQueryParams Behind=QueryParams;
+                    Behind.AddIgnoredActor(Contact);
+                    FHitResult Stop;
+                    const bool bStop=GetWorld()->LineTraceSingleByChannel(
+                        Stop,StartLocation,EndTrace,TraceChannel,Behind);
+                    O.WarmupContact=Contact;
+                    O.WarmupHeadRange=FVector::Dist(StartLocation,bStop ? Stop.Location : EndTrace);
+                }
+            }
         }
     }
     // Preserve weapon selection, then validate its final candidate and the
