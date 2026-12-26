@@ -7,6 +7,8 @@
 // authority and clients, before the first physics tick: every role makes the
 // visual base kinematic again, while only authority chooses the floor position.
 #include "NetcodePlus.h"
+#include "NCPCandyLiftGuard.h"
+#include "UTPickupHealth.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/SceneComponent.h"
 #include "Engine/Engine.h"
@@ -127,8 +129,14 @@ static bool NCFindBannerFloor(const AActor* Banner, FHitResult& OutHit)
 		&& OutHit.ImpactNormal.Z >= GNCBuffBannerMinFloorNormalZ;
 }
 
-static void NCHandleBuffBannerSpawned(AActor* Actor)
+static void NCHandlePickupSpawned(AActor* Actor)
 {
+	// Share the existing per-world spawn callback. A client has no game
+	// mode to install the lift guard, and movement ignores are local state.
+	if (Actor && !Actor->HasAuthority() && Actor->IsA(AUTPickupHealth::StaticClass()))
+	{
+		ANCPCandyLiftGuard::HandleClientPickup(Actor);
+	}
 	if (!NCIsHealthRegenBanner(Actor))
 	{
 		return;
@@ -174,7 +182,7 @@ static void NCRegisterBuffBannerWorld(UWorld* World)
 	}
 
 	const FDelegateHandle Handle = World->AddOnActorSpawnedHandler(
-		FOnActorSpawned::FDelegate::CreateStatic(&NCHandleBuffBannerSpawned));
+		FOnActorSpawned::FDelegate::CreateStatic(&NCHandlePickupSpawned));
 	GNCBuffBannerSpawnHandles.Add(WorldKey, Handle);
 }
 

@@ -13,16 +13,25 @@ DEFINE_LOG_CATEGORY_STATIC(LogNCPCandyGuard, Log, All);
 
 namespace
 {
-	// Sweep cadence. Hub lifts travel ~400uu/s, so 0.25s ≈ 100uu between
-	// looks; the vertical detection margin below stays ahead of that — and
-	// even a missed window can only produce a cosmetic pass-through, never a
-	// jam, because hardened candies don't block lift sweeps.
+	const TCHAR* const NCPCandyPaths[] =
+	{
+		TEXT("/Game/Blueprints/ElimPlusStuff/CandyPlaceholder.CandyPlaceholder_C"),
+		TEXT("/Game/Blueprints/ElimPlusStuff/WipeCandyPlaceholder.WipeCandyPlaceholder_C")
+	};
+
+	bool IsLiveCandyPickup(const AUTPickupHealth* Pickup)
+	{
+		return IsValid(Pickup) && !Pickup->IsPendingKillPending() && Pickup->State.bActive;
+	}
+
+	// Spawn handlers make collision safe immediately. The slower sweep handles
+	// post-construction components, streamed platforms and placement.
 	const float SweepInterval = 0.25f;
 	// Slop around platform bounds that counts as "the lift interacts here".
-	const float LiftMarginXY = 40.f;
+	const float LiftMarginXY = 86.f;
 	const float LiftMarginZ = 120.f;
 	// How far past a hull face an evicted candy is pushed before floor-tracing.
-	const float EvictExitPad = 80.f;
+	const float EvictExitPad = 96.f;
 	// A candy slower than this (squared) counts as at rest for Home updates.
 	const float RestSpeedSq = 25.f;
 
@@ -36,12 +45,14 @@ ANCPCandyLiftGuard::ANCPCandyLiftGuard(const FObjectInitializer& ObjectInitializ
 	: Super(ObjectInitializer)
 {
 	PrimaryActorTick.bCanEverTick = true;
+	// Each peer owns its guard. No new actor channel or protocol for older 329s.
 	bReplicates = false;
+	bAllowTickBeforeBeginPlay = false;
 }
 
 ANCPCandyLiftGuard* ANCPCandyLiftGuard::EnsureSpawned(UWorld* World)
 {
-	if (World == nullptr || World->GetNetMode() == NM_Client)
+	if (World == nullptr || World->bIsTearingDown)
 	{
 		return nullptr;
 	}
@@ -56,20 +67,35 @@ ANCPCandyLiftGuard* ANCPCandyLiftGuard::EnsureSpawned(UWorld* World)
 
 bool ANCPCandyLiftGuard::IsCandy(const AActor* Actor)
 {
-	return Actor != nullptr
-		&& Actor->IsA(AUTPickupHealth::StaticClass())
-		&& Actor->GetClass()->GetName().Contains(TEXT("Candy"));
+	if (!IsValid(Actor) || Actor->IsPendingKillPending() || !Actor->IsA(AUTPickupHealth::StaticClass()))
+	{
+		return false;
+	}
+	static const FName ElimName(TEXT("CandyPlaceholder_C"));
+	static const FName WipeName(TEXT("WipeCandyPlaceholder_C"));
+	const FName ClassName = Actor->GetClass()->GetFName();
+	if (ClassName != ElimName && ClassName != WipeName)
+	{
+		return false;
+	}
+	const FString ClassPath = Actor->GetClass()->GetPathName();
+	for (const TCHAR* Path : NCPCandyPaths)
+	{
+		if (ClassPath == Path)
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 void ANCPCandyLiftGuard::HardenPrim(UPrimitiveComponent* Prim)
 {
-	if (Prim == nullptr)
+	if (!IsValid(Prim))
 	{
 		return;
 	}
-	// A lift sweep that blocks on this body is what wedges the platform
-	// (bMoveWasBlocked) and desyncs its timeline for good — so it must never
-	// block. Worst case is a visual pass-through.
+	// Preserve pawn overlaps. Neither the pickup nor its mesh should block a lift.
 	Prim->SetCollisionResponseToChannel(ECC_WorldDynamic, ECR_Ignore);
 	// Not shootable, not splash-shovable (Jeremy 2026-08-06).
 	Prim->SetCollisionResponseToChannel(COLLISION_PROJECTILE, ECR_Ignore);
@@ -81,14 +107,32 @@ void ANCPCandyLiftGuard::HardenPrim(UPrimitiveComponent* Prim)
 
 void ANCPCandyLiftGuard::HardenCandy(AActor* Candy)
 {
-	if (Candy == nullptr)
+	if (!IsValid(Candy))
 	{
 		return;
+	}
+	// AUTPickup creates a static capsule. Both server teleports and replicated
+	// movement go through MoveComponent, which rejects initialized static roots.
+	USceneComponent* Root = Candy->GetRootComponent();
+	if (!Candy->IsTemplate() && IsValid(Root) && Root->Mobility != EComponentMobility::Movable)
+	{
+		Root->SetMobility(EComponentMobility::Movable);
+		if (!IsValid(Candy) || Candy->IsPendingKillPending())
+		{
+			return;
+		}
 	}
 	TInlineComponentArray<UPrimitiveComponent*> Prims(Candy);
 	for (UPrimitiveComponent* Prim : Prims)
 	{
-		HardenPrim(Prim);
+		if (!IsValid(Candy) || Candy->IsPendingKillPending())
+		{
+			return;
+		}
+		if (IsValid(Prim))
+		{
+			HardenPrim(Prim);
+		}
 	}
 }
 
@@ -98,13 +142,8 @@ void ANCPCandyLiftGuard::HardenClassTemplates(UClass* CandyClass)
 	{
 		return;
 	}
-	// Fix the archetypes up the BP chain: SCS component templates plus the
-	// templates behind BeginPlay AddComponent nodes (the bouncing orb mesh
-	// lives there). Live physics state doesn't exist on templates, so the
-	// response/flag writes are plain data edits — every spawn after this is
-	// born hardened. Process-lifetime change, re-applied per map by BeginPlay.
-	// The Blueprint CDO also owns inherited/native default subobjects that are
-	// not necessarily represented by SCS or ComponentTemplates.
+	// Cover the inherited capsule, SCS mesh and AddComponent templates.
+	// Mobility is changed on live roots only.
 	HardenCandy(Cast<AActor>(CandyClass->GetDefaultObject()));
 
 	for (UClass* C = CandyClass; C != nullptr; C = C->GetSuperClass())
@@ -133,7 +172,7 @@ void ANCPCandyLiftGuard::HardenClassTemplates(UClass* CandyClass)
 
 void ANCPCandyLiftGuard::MakeLiftIgnoreCandy(AUTLift* Lift, AActor* Candy)
 {
-	if (Lift != nullptr && Candy != nullptr)
+	if (IsValid(Lift) && IsValid(Candy) && !Candy->IsPendingKillPending())
 	{
 		if (UPrimitiveComponent* LiftComp = Lift->GetEncroachComponent())
 		{
@@ -146,7 +185,7 @@ void ANCPCandyLiftGuard::MakeLiftIgnoreCandy(AUTLift* Lift, AActor* Candy)
 
 void ANCPCandyLiftGuard::OnActorSpawned(AActor* Actor)
 {
-	if (Role != ROLE_Authority || Actor == nullptr)
+	if (!IsValid(Actor))
 	{
 		return;
 	}
@@ -164,6 +203,10 @@ void ANCPCandyLiftGuard::OnActorSpawned(AActor* Actor)
 		// which is why class templates are also hardened; the directional lift
 		// ignore below needs only the actor pointer and closes the race now.
 		HardenCandy(Actor);
+		if (!IsValid(Actor) || Actor->IsPendingKillPending())
+		{
+			return;
+		}
 		for (TActorIterator<AUTLift> It(World); It; ++It)
 		{
 			MakeLiftIgnoreCandy(*It, Actor);
@@ -184,20 +227,26 @@ void ANCPCandyLiftGuard::OnActorSpawned(AActor* Actor)
 	}
 }
 
+void ANCPCandyLiftGuard::HandleClientPickup(AActor* Actor)
+{
+	// Run during initial replication, before the first correction. A locally
+	// spawned guard has ROLE_Authority even on a remote client, so use net mode.
+	if (IsCandy(Actor) && Actor->GetNetMode() == NM_Client)
+	{
+		if (ANCPCandyLiftGuard* Guard = EnsureSpawned(Actor->GetWorld()))
+		{
+			Guard->OnActorSpawned(Actor);
+		}
+	}
+}
+
 void ANCPCandyLiftGuard::BeginPlay()
 {
 	Super::BeginPlay();
-	if (Role == ROLE_Authority)
+	if (GetNetMode() != NM_Client)
 	{
-		// Archetype hardening at match start, before later death drops:
-		// ElimPlus and Wipeout use separate candy Blueprints. Instance hardening
-		// in Sweep() still covers any candy class these paths don't name.
-		const TCHAR* const CandyClassPaths[] =
-		{
-			TEXT("/Game/Blueprints/ElimPlusStuff/CandyPlaceholder.CandyPlaceholder_C"),
-			TEXT("/Game/Blueprints/ElimPlusStuff/WipeCandyPlaceholder.WipeCandyPlaceholder_C")
-		};
-		for (const TCHAR* CandyClassPath : CandyClassPaths)
+		// Only the authority loads the mode assets. Clients use live instances.
+		for (const TCHAR* CandyClassPath : NCPCandyPaths)
 		{
 			UClass* CandyClass = LoadClass<AUTPickupHealth>(nullptr, CandyClassPath);
 			if (CandyClass != nullptr)
@@ -210,13 +259,9 @@ void ANCPCandyLiftGuard::BeginPlay()
 				UE_LOG(LogNCPCandyGuard, Log, TEXT("[CandyGuard] Candy class %s not found — relying on instance hardening"), CandyClassPath);
 			}
 		}
-
-		if (UWorld* World = GetWorld())
-		{
-			ActorSpawnedDelegateHandle = World->AddOnActorSpawnedHandler(
-				FOnActorSpawned::FDelegate::CreateUObject(
-					this, &ANCPCandyLiftGuard::OnActorSpawned));
-		}
+		ActorSpawnedDelegateHandle = GetWorld()->AddOnActorSpawnedHandler(
+			FOnActorSpawned::FDelegate::CreateUObject(
+				this, &ANCPCandyLiftGuard::OnActorSpawned));
 	}
 }
 
@@ -235,23 +280,50 @@ void ANCPCandyLiftGuard::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void ANCPCandyLiftGuard::RelocateCandy(AActor* Candy, const FVector& Target)
 {
-	Candy->SetActorLocation(Target, false, nullptr, ETeleportType::TeleportPhysics);
+	AUTPickupHealth* Pickup = Cast<AUTPickupHealth>(Candy);
+	if (!IsLiveCandyPickup(Pickup) || !Pickup->HasAuthority() || Pickup->GetNetMode() == NM_Client
+		|| Target.ContainsNaN()
+		|| Target.Equals(Pickup->GetActorLocation(), 0.1f))
+	{
+		return;
+	}
 
-	// Simulating components (the bouncing orb mesh) do not follow a kinematic
-	// root — move and still them explicitly or the visual stays behind.
-	TInlineComponentArray<UPrimitiveComponent*> Prims(Candy);
+	// A move can synchronously deliver OnOverlapBegin, consume the candy or
+	// destroy it. Never move a detached visual after a rejected root move.
+	const bool bMoved = Pickup->SetActorLocation(Target, false, nullptr, ETeleportType::TeleportPhysics);
+	if (!IsLiveCandyPickup(Pickup))
+	{
+		return;
+	}
+	if (!bMoved || !Pickup->GetActorLocation().Equals(Target, 0.1f))
+	{
+		UE_LOG(LogNCPCandyGuard, Warning, TEXT("[CandyGuard] %s relocation failed: wanted %s, got %s"),
+			*Pickup->GetName(), *Target.ToString(), *Pickup->GetActorLocation().ToString());
+		return;
+	}
+
+	TInlineComponentArray<UPrimitiveComponent*> Prims(Pickup);
 	for (UPrimitiveComponent* Prim : Prims)
 	{
-		if (Prim != nullptr && Prim->IsSimulatingPhysics())
+		if (IsValid(Prim) && Prim->IsSimulatingPhysics())
 		{
-			Prim->SetWorldLocation(Target, false, nullptr, ETeleportType::TeleportPhysics);
+			if (Prim != Pickup->GetRootComponent())
+			{
+				Prim->SetWorldLocation(Target, false, nullptr, ETeleportType::TeleportPhysics);
+				if (!IsLiveCandyPickup(Pickup) || !IsValid(Prim))
+				{
+					return;
+				}
+			}
 			Prim->SetPhysicsLinearVelocity(FVector::ZeroVector);
 			Prim->SetPhysicsAngularVelocity(FVector::ZeroVector);
 		}
 	}
 
-	// Pickups can be net-dormant; without a flush clients keep the old spot.
-	Candy->FlushNetDormancy();
+	Pickup->FlushNetDormancy();
+	Pickup->ForceNetUpdate();
+	UE_LOG(LogNCPCandyGuard, Log, TEXT("[CandyGuard] %s relocated to %s"),
+		*Pickup->GetName(), *Pickup->GetActorLocation().ToString());
 }
 
 bool ANCPCandyLiftGuard::InsideAnyHull(const FVector& Loc, const TArray<FLiftInfo>& Lifts)
@@ -303,26 +375,44 @@ FVector ANCPCandyLiftGuard::PickEvictionTarget(UWorld* World, const FVector& See
 		Exits.Add({ Container->Hull.Max.Y - Base.Y, FVector(Base.X, Container->Hull.Max.Y + EvictExitPad, Base.Z) });
 		Exits.Sort([](const FExit& A, const FExit& B) { return A.Dist < B.Dist; });
 
-		for (const FExit& Exit : Exits)
+		// Check clearance for the standing UT capsule (40 x 108), with
+		// a small margin. The floor below a drop can be the top of trim.
+		// Prefer the entrance beside the lower stop before looking higher.
+		const FCollisionObjectQueryParams Floors(ECC_WorldStatic);
+		const FCollisionShape Room = FCollisionShape::MakeCapsule(42.f, 110.f);
+		const float Entrance = Container->Lift->GetActorLocation().Z;
+		const auto FindFloor = [&](const FVector& Spot, float Depth, FVector& Landing)
 		{
 			FHitResult Floor;
-			if (World->LineTraceSingleByChannel(Floor, Exit.Spot + FVector(0, 0, 150.f),
-				Exit.Spot - FVector(0, 0, 4000.f), ECC_WorldStatic, Params))
+			if (!World->LineTraceSingleByObjectType(Floor, Spot + FVector(0, 0, 150.f),
+				Spot - FVector(0, 0, Depth), Floors, Params) ||
+				Floor.bStartPenetrating || Floor.ImpactNormal.Z < 0.7f)
 			{
-				return Floor.Location + FVector(0, 0, 40.f);
+				return false;
+			}
+			Landing = Floor.ImpactPoint + FVector(0, 0, 60.f);
+			const FVector Standing = Floor.ImpactPoint + FVector(0, 0, 112.f);
+			return !InsideAnyHull(Landing, Lifts) &&
+				!World->OverlapBlockingTestByChannel(Standing, FQuat::Identity, ECC_Pawn, Room, Params);
+		};
+		for (float Extra : { 0.f, 96.f, 192.f })
+		{
+			for (const FExit& Exit : Exits)
+			{
+				const FVector Spot = Exit.Spot + (Exit.Spot - Base).GetSafeNormal2D() * Extra;
+				FVector Landing;
+				if (FindFloor(FVector(Spot.X, Spot.Y, Entrance), 150.f, Landing) ||
+					FindFloor(Spot, 4000.f, Landing))
+				{
+					return Landing;
+				}
 			}
 		}
 	}
 
-	// No usable side exit (enclosed shaft): straight down, ignoring lifts.
-	// Hardened candies can't jam the lift from there regardless.
-	FHitResult Floor;
-	if (World->LineTraceSingleByChannel(Floor, Base + FVector(0, 0, 200.f),
-		Base - FVector(0, 0, 5000.f), ECC_WorldStatic, Params))
-	{
-		return Floor.Location + FVector(0, 0, 40.f);
-	}
-	return Base;
+	// Keep a collectible candy in place if the shaft has no verified exit.
+	// Lift sweeps still ignore it. Never teleport it blindly down the shaft.
+	return Seed;
 }
 
 void ANCPCandyLiftGuard::Tick(float DeltaTime)
@@ -344,7 +434,10 @@ void ANCPCandyLiftGuard::Sweep()
 		return;
 	}
 
-	// --- Lift platforms: bounds, swept-path hull, moved-since-last-sweep ---
+	// Client sweeps only maintain local collision relationships. They do not
+	// invoke lift Blueprint logic, choose destinations or move pickups.
+	const bool bMayRelocate = World->GetNetMode() != NM_Client;
+	TArray<AUTLift*> Platforms;
 	TArray<FLiftInfo> Lifts;
 	for (TActorIterator<AUTLift> It(World); It; ++It)
 	{
@@ -353,6 +446,12 @@ void ANCPCandyLiftGuard::Sweep()
 		{
 			continue;
 		}
+		Platforms.Add(*It);
+		if (!bMayRelocate)
+		{
+			continue;
+		}
+
 		const FVector CompLoc = Comp->GetComponentLocation();
 		FVector* LastLoc = LiftCompLastPos.Find(Comp);
 		const bool bMoving = LastLoc != nullptr && !CompLoc.Equals(*LastLoc, 2.f);
@@ -363,27 +462,23 @@ void ANCPCandyLiftGuard::Sweep()
 		Info.Box = Comp->Bounds.GetBox();
 		Info.Detect = ExpandByMargins(Info.Box);
 
-		// Swept path: replay the platform box at every stop, offset from the
-		// stop nearest the platform's current center. GetStops() is the lift
-		// BP's own data (Generic_Lift implements it for navmesh export); a
-		// lift class without it degrades to current-bounds detection, which
-		// the moving/embedded checks below still cover.
+		// GetStops gives absolute stops. Anchor the box to the moving
+		// component (including its mesh pivot offset), not the nearest stop.
+		// Otherwise the shaft estimate jumps midway through every ride.
 		FBox Hull = Info.Box;
-		const TArray<FVector> Stops = It->GetStops();
-		if (Stops.Num() > 0)
+		// Generic_Lift reports the moving Mesh and the fixed Top Preview.
+		// Include Scene1, its fixed bottom stop, even if the first sweep
+		// happens after the deck has already passed the dropped pickup.
+		static const FName GenericLiftName(TEXT("Generic_Lift_C"));
+		if (It->GetClass()->GetFName() == GenericLiftName)
 		{
-			const FVector Center = Info.Box.GetCenter();
-			FVector Ref = Stops[0];
-			for (const FVector& Stop : Stops)
+			Hull += Info.Box.ShiftBy(It->GetActorLocation() - CompLoc);
+		}
+		for (const FVector& Stop : It->GetStops())
+		{
+			if (!Stop.ContainsNaN())
 			{
-				if (FVector::DistSquared(Stop, Center) < FVector::DistSquared(Ref, Center))
-				{
-					Ref = Stop;
-				}
-			}
-			for (const FVector& Stop : Stops)
-			{
-				Hull += Info.Box.ShiftBy(Stop - Ref);
+				Hull += Info.Box.ShiftBy(Stop - CompLoc);
 			}
 		}
 		Info.Hull = ExpandByMargins(Hull);
@@ -397,7 +492,7 @@ void ANCPCandyLiftGuard::Sweep()
 	for (TActorIterator<AUTPickupHealth> It(World); It; ++It)
 	{
 		AUTPickupHealth* Candy = *It;
-		if (Candy->IsPendingKillPending() || !IsCandy(Candy))
+		if (!IsCandy(Candy))
 		{
 			continue;
 		}
@@ -409,13 +504,21 @@ void ANCPCandyLiftGuard::Sweep()
 			// Also covers deferred Blueprint construction: OnActorSpawned may run
 			// before every BP component exists, while first sight happens afterward.
 			HardenCandy(Candy);
+			if (!IsValid(Candy) || Candy->IsPendingKillPending())
+			{
+				continue;
+			}
 		}
 
 		// Catch-all for pre-existing actors, streaming lifts, or a missed spawn
 		// notification. Reapplying an existing move-ignore relationship is cheap.
-		for (const FLiftInfo& Info : Lifts)
+		for (AUTLift* Lift : Platforms)
 		{
-			MakeLiftIgnoreCandy(Info.Lift, Candy);
+			MakeLiftIgnoreCandy(Lift, Candy);
+		}
+		if (!bMayRelocate || !IsLiveCandyPickup(Candy))
+		{
+			continue;
 		}
 
 		const FVector Loc = Candy->GetActorLocation();
@@ -427,7 +530,7 @@ void ANCPCandyLiftGuard::Sweep()
 			const FVector Target = PickEvictionTarget(World, Loc, Home, Lifts);
 			if (!Target.Equals(Loc))
 			{
-				UE_LOG(LogNCPCandyGuard, Log, TEXT("[CandyGuard] %s below KillZ — restoring to %s"),
+				UE_LOG(LogNCPCandyGuard, Verbose, TEXT("[CandyGuard] %s below KillZ — restoring to %s"),
 					*Candy->GetName(), *Target.ToString());
 				RelocateCandy(Candy, Target);
 			}
@@ -456,7 +559,7 @@ void ANCPCandyLiftGuard::Sweep()
 		if (bEvict)
 		{
 			const FVector Target = PickEvictionTarget(World, Loc, Home, Lifts);
-			UE_LOG(LogNCPCandyGuard, Log, TEXT("[CandyGuard] %s: %s — relocating to %s"),
+			UE_LOG(LogNCPCandyGuard, Verbose, TEXT("[CandyGuard] %s: %s — relocating to %s"),
 				*Candy->GetName(), Why, *Target.ToString());
 			RelocateCandy(Candy, Target);
 			continue;

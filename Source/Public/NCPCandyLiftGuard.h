@@ -1,52 +1,52 @@
-// NCPCandyLiftGuard — server-side keeper for the candy orbs that ElimPlus and
-// Wipeout drop on PreventDeath (BPs CandyPlaceholder and WipeCandyPlaceholder,
-// physics-simulated AUTPickupHealth pickups).
+// Health drops on moving platforms (ElimPlus and Wipeout).
 //
-// THE BUG (2026-08-06): someone dies mid-lift, the candy spawns in the shaft,
-// and the lift JAMS — AUTLift::MoveLiftTo sweeps the platform, the sweep
-// blocks on the candy's physics body (bMoveWasBlocked), and the Generic_Lift
-// "Lift Move" timeline finishes with the platform physically wedged, leaving
-// the BP's logical position desynced from the mesh until the candy is eaten.
+// These two pickups inherit a static capsule from AUTPickup. The ordinary
+// health pickups placed in maps should keep that default. For a death drop,
+// however, a registered static root rejects both SetActorLocation on the
+// server and movement corrections on a remote client. Shipping still rejects
+// these moves even though it omits the mobility warning.
 //
-// The candy BP's own recovery (ReceiveHit -> cast the lift -> MoveLiftTo back
-// to start) can never be reliable:
-//   1. Generic_Lift's timeline update calls MoveLiftTo(VLerp(...)) every tick,
-//      stomping any external move a frame later.
-//   2. It only "works on some lifts": the BP casts AsGeneric_Lift and falls
-//      back to AsUTLift — but the reset target (Generic_Lift's LiftStart BP
-//      variable) doesn't exist on other lift classes, so custom/map lift BPs
-//      get no valid target. (AUTLift::LiftStartLocation is protected C++,
-//      invisible to BP.)
-//   3. Physics-contact ReceiveHit needs Simulation Generates Hit Events and is
-//      unreliable against a fast-sleeping body (candy is ESleepFamily::Sensitive).
+// Platform collision
+// ------------------
+// AUTLift::MoveLiftTo sweeps the encroach component on each peer. Its ignore
+// list belongs to the component and is not part of movement replication.
+// A candy left in that sweep on just one machine can separate the platform
+// from the timeline that drives it. A rider using relative movement can then
+// appear at a different height on that machine.
 //
-// THE FIX — never command the lift; make the jam impossible and keep the orb
-// grabbable. Three layers:
-//   1. HARDEN: every candy primitive ignores ECC_WorldDynamic, and each lift's
-//      encroach component directionally ignores every candy while moving — a
-//      lift sweep can no longer block on it regardless of the lift's object
-//      channel (worst case the platform passes through the orb). The same
-//      pass makes the orb non-shootable per Jeremy 2026-08-06: ignore
-//      COLLISION_PROJECTILE + both weapon trace channels, and ignore radial
-//      impulse/force so splash can't shove it either. Applied at TWO levels:
-//      both candy classes' archetypes are fixed once at match start
-//      (every later orb is born hardened — no first-sweep window in which a
-//      moving lift could still wedge on a fresh corpse-drop), and a synchronous
-//      world-spawn callback hardens each live instance before SpawnActor returns.
-//      The periodic sweep re-applies lift relationships and performs one
-//      post-construction instance hardening pass as the catch-all.
-//   2. EVICT (4 Hz sweep): a candy inside a lift's swept path (platform bounds
-//      replayed across GetStops(), plus margins) — including the died-mid-lift
-//      spawn case on first sight — teleports to its last known-good resting
-//      spot, or to a floor spot just OUTSIDE the lift path (nearest-face exit,
-//      floor-traced ignoring lifts) so it lands beside the lift, not in it.
-//   3. RESTORE: below-KillZ candies come back instead of being lost.
-// Relocations move the actor and every simulating component, zero velocities,
-// and FlushNetDormancy so clients see the move.
+// Install the directional ignore immediately when the pickup appears. The
+// sweep covers deferred Blueprint construction, later components and streamed
+// platforms. The map retains full control of its timeline and rider handling.
 //
-// Spawned by WipeoutGame + ElimPlusGame in HandleMatchHasStarted via
-// EnsureSpawned (same pattern as ANCAccuracyStatsReplicator). Not replicated;
-// pure server logic. No-ops on maps/modes without candies or lifts.
+// Ownership
+// ---------
+// ElimPlusGame and WipeoutGame create the authority guard at match start.
+// A remote client creates a local guard when it receives its first supported
+// pickup, including when joining an existing round. The guard does not use
+// an actor channel. Older 329 builds can still join without a new RPC.
+//
+// A local guard can have authority over itself even on a client. Gate all
+// gameplay decisions by world net mode. Clients only apply local collision
+// rules and make the pickup root movable for replicated transforms.
+//
+// Placement
+// ---------
+// Only the server may select a new location. Use a saved resting spot or
+// check the space beside the entire shaft, including the platform endpoints.
+// A mesh pivot may be hundreds of units away from the center of its bounds.
+// A moving deck is never a valid reference for the next stationary stop.
+//
+// A teleport can enter a pawn overlap and consume a pickup synchronously.
+// Recheck activity, lifetime and the actual position before replicating a
+// successful move. All pickup eligibility and healing stay with the Blueprint.
+//
+// Mobility permits explicit relocation. It does not enable physics. Preserve
+// pawn overlaps and ignore projectile, weapon and radial impulse interactions
+// on both sides. Test both the visual mesh and the pickup collision capsule
+// after relocation, splash damage and a subsequent lift cycle.
+//
+// See NCPCandyLiftGuard.cpp for the server and client paths.
+
 #pragma once
 
 #include "NetcodePlus.h"
@@ -67,8 +67,11 @@ public:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Tick(float DeltaTime) override;
 
-	/** Find-or-spawn the world's guard. Server only; cheap to call repeatedly. */
+	/** Find-or-spawn the world's guard. The guard itself is local. */
 	static ANCPCandyLiftGuard* EnsureSpawned(UWorld* World);
+
+	/** Called by the shared pickup spawn hook on remote clients. */
+	static void HandleClientPickup(AActor* Actor);
 
 private:
 	struct FLiftInfo
@@ -82,8 +85,7 @@ private:
 
 	void Sweep();
 
-	/** True for the PreventDeath candy orbs — same identification the modes'
-	 *  CheckRelevance whitelists use (AUTPickupHealth subclass named *Candy*). */
+	/** Restrict mobility changes to the two supported pickup Blueprints. */
 	static bool IsCandy(const AActor* Actor);
 
 	/** Collision hardening for one primitive: normal lifts can't block on it,
@@ -111,9 +113,7 @@ private:
 	 *  velocities zeroed, and flush dormancy so the move replicates. */
 	static void RelocateCandy(AActor* Candy, const FVector& Target);
 
-	/** Where an evicted candy should go: Home if it's clear of every lift
-	 *  path, else a floor spot pushed out of the containing hull's nearest
-	 *  face (traced ignoring lifts), else straight down, else Seed itself. */
+	/** Use a safe home or walkable side exit. Keep Seed if none is available. */
 	FVector PickEvictionTarget(UWorld* World, const FVector& Seed,
 		const FVector* Home, const TArray<FLiftInfo>& Lifts) const;
 
