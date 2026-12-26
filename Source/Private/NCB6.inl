@@ -363,7 +363,7 @@ namespace NCB6
         if(!B.Count || B.Count>MaxBodies || B.Event!=S.Event || B.Stamp!=O.Stamp ||
            B.Timestamp!=O.ClientTime || B.Mode!=S.Mode)return TEXT("no_batch");
         const double Now=FPlatformTime::Seconds();
-        if(!Shooter || !FMath::IsFinite(RTT) || RTT<=0.f || RTT>.180f ||
+        if(!Shooter || !FMath::IsFinite(RTT) || RTT<=0.f || RTT>.230f ||
            Now<B.At || Now-B.At>.020 || B.Cadence<10 || B.Cadence>250)return TEXT("timing");
         // Tie the reported frame cadence to the same marked move B5 admitted.
         // A combined move may span several client frames, never a free epoch.
