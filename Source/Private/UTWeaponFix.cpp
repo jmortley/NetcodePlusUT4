@@ -884,6 +884,60 @@ static FUnclaimedRenderSample EvaluateUnclaimedRenderSample(
     return Result;
 }
 
+namespace NCFrameShot
+{
+    static const NCB6::FBounds* ServerBounds(AUTCharacter* P,float Age)
+    {
+        if (!P || !P->GetWorld() || !FMath::IsFinite(Age) || Age<=0.f || Age>.25f) return nullptr;
+        const auto* Data=NCB6::Worlds.Find(P->GetWorld());
+        return Data ? Data->Bounds.Find(P) : nullptr;
+    }
+
+    static bool ServerGap(AUTCharacter* P,float Age,FVector& Center)
+    {
+        const auto* Bounds=ServerBounds(P,Age);
+        auto* T=Cast<ATeamArenaCharacter>(P);
+        if (!Bounds || !T || !P->GetCapsuleComponent() || !P->UTCharacterMovement ||
+            P->UTCharacterMovement->bJustTeleported || P->UTCharacterMovement->bIsFloorSliding ||
+            P->SavedPositions.Num()<2 || !T->OrderPostures().Num()) return false;
+        const auto& Pose=T->OrderPostures().Last();
+        const auto& Last=P->SavedPositions.Last();
+        const float Now=P->GetWorld()->GetTimeSeconds();
+        return Pose.Time==Last.Time && !Pose.bTeleported && !Pose.bFloorSliding &&
+            Pose.HalfHeight==P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() &&
+            !Last.Velocity.ContainsNaN() && !P->GetVelocity().ContainsNaN() &&
+            NCB6::ReadGapSample(*Bounds,T,Now,Now-Age,Last.Time,Center);
+    }
+
+    // A missing pose can only excuse a bystander. Require all measured and
+    // network positions to stay far to one side of both eyes and the muzzle.
+    static bool RemoteBlockerClear(AUTWeaponFix* W,AUTCharacter* P,float Age,
+        const FVector& From,const FVector& Entry,const FVector& A,const FVector& B,float Radius)
+    {
+        const auto* Bounds=ServerBounds(P,Age);
+        if (!Bounds || !W || W->GetWorld()!=P->GetWorld()) return false;
+        float Clearance=0.f;
+        return NCB6::OffLane(*Bounds,NCB6::FLane(From,Entry,A,B,Radius),P,W,
+            FPlatformTime::Seconds(),Clearance,P->GetWorld()->GetTimeSeconds()-Age);
+    }
+}
+
+// The first rifle test and the final order check must sample the same lift.
+static bool NCFrameLiftSample(AUTWeaponFix* W,AUTCharacter* P,float Age,FVector& Center)
+{
+    const auto* S=NCFrameShot::Trace;
+    return S && S->Weapon==W && S->Decision && S->Order.Mode==5 && !S->Six.bUse &&
+        MovementBaseUtility::UseRelativeLocation(P->GetMovementBase()) &&
+        NCFrameShot::ServerGap(P,Age,Center);
+}
+
+FVector NCFrameHeadBody(AUTWeaponFix* W,AUTCharacter* P,float Age)
+{
+    FVector Center;
+    return NCFrameLiftSample(W,P,Age,Center) ? Center : P->GetRewindLocation(Age);
+}
+
+extern bool NCGetHeadCorrectionBand(float&,float&,float&);
 #include "NCOrder.inl"
 #include "NCUpgrade.inl"
 
@@ -5455,9 +5509,9 @@ void AUTWeaponFix::Tick(float DeltaTime)
         {
             NCFrameShot::Grant(this,UTOwner);
             ClientConfirmFireEvent(NCFrameShot::AdvertMode,NCFrameShot::Advert);
+            NCB6::Watch(GetWorld());
             if(NCB6::Enabled())
             {
-                NCB6::Watch(GetWorld());
                 if(auto* Peer6=NCFrameShot::PeerFor(this,UTOwner))Peer6->bSix=true;
                 ClientConfirmFireEvent(NCFrameShot::AdvertMode,NCB6::Advert);
             }
@@ -6530,6 +6584,9 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
             if (bTeammatesBlockHitscan || !GS || !GS->OnSameTeam(UTOwner, Target))
             {
                 if (bSix && SixScope->Six.Excludes(Target)) continue;
+                FVector LiftCenter;
+                const bool bLiftSample=Role==ROLE_Authority &&
+                    NCFrameLiftSample(this,Target,TargetSampleTime,LiftCenter);
                 if (bRenderAuthoritativeTargeting || bBoundedHistoricalShot)
                 {
                     int32 RenderOlderIndex = INDEX_NONE;
@@ -6537,7 +6594,8 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
                     const bool bHasContinuousRenderHistory = HasContinuousRenderHistory(
                         Target, TargetSampleTime, ActualPredictionTime,
                         RenderOlderIndex, RenderNewerIndex);
-                    if ((bRenderAuthoritativeTargeting && !bRenderAuthorityTimingValid) || !bHasContinuousRenderHistory)
+                    if ((bRenderAuthoritativeTargeting && !bRenderAuthorityTimingValid) ||
+                        (!bHasContinuousRenderHistory && !bLiftSample))
                     {
                         RecordUnverifiableBlocker(Target, Target->GetActorLocation(), 0.f);
 
@@ -6595,7 +6653,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
                 // Stock-style modes sample raw validation history. Opted-in
                 // claimless modes substitute the one estimated render-time
                 // sample here, so there is no raw OR render acceptance union.
-                FVector TargetLocation = ((TargetSampleTime > 0.f) && (Role == ROLE_Authority))
+                FVector TargetLocation = bLiftSample ? LiftCenter : ((TargetSampleTime > 0.f) && (Role == ROLE_Authority))
                     ? Target->GetRewindLocation(TargetSampleTime)
                     : Target->GetActorLocation();
 

@@ -23,6 +23,20 @@
 static TAutoConsoleVariable<float> CVarHeadBandLow(   TEXT("ncp.HeadBandLow"),   45.f, TEXT("Head-sphere centre lower bound: capsule top minus this many uu."));
 static TAutoConsoleVariable<float> CVarHeadBandHigh(  TEXT("ncp.HeadBandHigh"),   5.f, TEXT("Head-sphere centre upper bound: capsule top minus this many uu."));
 static TAutoConsoleVariable<float> CVarHeadBandXY(    TEXT("ncp.HeadBandXY"),    22.f, TEXT("Max head-sphere centre offset off the capsule axis (uu)."));
+
+// A hub can tighten the allowed band. A wider first pass must never widen
+// the final correction's safety limits.
+bool NCGetHeadCorrectionBand(float& Low, float& High, float& XY)
+{
+    Low=CVarHeadBandLow.GetValueOnGameThread();
+    High=CVarHeadBandHigh.GetValueOnGameThread();
+    XY=CVarHeadBandXY.GetValueOnGameThread();
+    if (!FMath::IsFinite(Low) || !FMath::IsFinite(High) || !FMath::IsFinite(XY)) return false;
+    Low=FMath::Min(Low,45.f);
+    High=FMath::Max(High,5.f);
+    XY=FMath::Min(XY,22.f);
+    return High<=Low && XY>=0.f;
+}
 static TAutoConsoleVariable<float> CVarHeadSlackScale(TEXT("ncp.HeadSlackScale"), 1.f, TEXT("High-ping head slack = targetSpeed * rewindTime * this (0 disables)."));
 static TAutoConsoleVariable<float> CVarHeadSlackMax(  TEXT("ncp.HeadSlackMax"),  25.f, TEXT("Hard cap (uu) on the high-ping head slack added to the sphere radius."));
 
@@ -311,6 +325,7 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 	// This calls UTWeaponFix::HitScanTrace, which now handles the detailed rewinding
 	HitScanTrace(SpawnLocation, EndTrace, InstantHitInfo[CurrentFireMode].TraceHalfSize, Hit, PredictionTime);
 	extern bool NCFrameValidateUpgrade(AUTWeaponFix*, AUTCharacter*, bool, float, bool, FVector*);
+	extern FVector NCFrameHeadBody(AUTWeaponFix*, AUTCharacter*, float);
 	extern bool NCFrameSlideContact(AUTPlusSniper*, AUTCharacter*, AUTCharacter*&, FVector&);
 	AUTCharacter* VerifiedSlideHead = nullptr;
 	AUTCharacter* Primary = Cast<AUTCharacter>(Hit.Actor.Get());
@@ -540,7 +555,7 @@ void AUTPlusSniper::FireInstantHit(bool bDealDamage, FHitResult* OutHit)
 				Off.Z = FMath::Clamp(Off.Z, HH - kHeadBandLow, HH - kHeadBandHigh);
 				Off.X = FMath::Clamp(Off.X, -kHeadBandXY, kHeadBandXY);
 				Off.Y = FMath::Clamp(Off.Y, -kHeadBandXY, kHeadBandXY);
-				const FVector HeadCentre = C->GetRewindLocation(PredictionTime) + Off;
+				const FVector HeadCentre = NCFrameHeadBody(this, C, PredictionTime) + Off;
 				// High-ping slack: the rewound capsule can reconstruct ~(target speed x rewind time)
 				// off from where the client saw the head; widen the sphere by that much so an honest
 				// headshot regs, velocity-gated (stationary -> 0, so a still target can't upgrade a

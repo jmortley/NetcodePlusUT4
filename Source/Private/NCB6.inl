@@ -53,9 +53,13 @@ namespace NCB6
         FWorldData* Data=Worlds.Find(Weak);
         if(!Data || !World) return;
         UNetDriver* Driver=World->GetNetDriver();
-        if(!Driver || !Enabled()) {Data->Tracks.Reset(); Data->Bounds.Reset(); return;}
-        const bool bGuard=Relevance.GetValueOnGameThread()==1;
-        if(!bGuard)Data->Bounds.Reset();
+        if(!Driver || NCFrameShot::OrderPolicy.GetValueOnGameThread()!=5)
+        {
+            Data->Tracks.Reset(); Data->Bounds.Reset(); return;
+        }
+        // Mode 5 needs actual poses even if token reconstruction is disabled.
+        const bool bReconstruct=Enabled();
+        if(!bReconstruct)Data->Tracks.Reset();
         for(auto It=Data->Bounds.CreateIterator();It;++It)
             if(!It.Key().IsValid())It.RemoveCurrent();
         const double Now=FPlatformTime::Seconds();
@@ -73,8 +77,10 @@ namespace NCB6
             }
             const uint32 K=Token(P);
             if(!K) {Data->Bounds.Remove(P); Data->Tracks.Remove(P); continue;}
-            if(bGuard)Data->Bounds.FindOrAdd(P).Record(P,Driver,Now,K);
-            if(MovementBaseUtility::UseRelativeLocation(P->GetMovementBase()) || !P->SavedPositions.Num())
+            const bool bPose=P->SavedPositions.Num() && !P->SavedPositions.Last().bTeleported &&
+                !P->UTCharacterMovement->bJustTeleported && !P->UTCharacterMovement->bIsFloorSliding;
+            Data->Bounds.FindOrAdd(P).Record(P,Driver,Now,K,World->GetTimeSeconds(),bPose);
+            if(!bReconstruct || MovementBaseUtility::UseRelativeLocation(P->GetMovementBase()) || !P->SavedPositions.Num())
             {
                 Data->Tracks.Remove(P); continue;
             }

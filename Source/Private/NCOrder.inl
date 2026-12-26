@@ -156,13 +156,31 @@ namespace NCFrameShot
         const float Gap=Now-L.Time;
         auto* Move=P->UTCharacterMovement;
         if (!FMath::IsFinite(Gap) || Gap<=0.f || L.bTeleported ||
-            Move->bJustTeleported || MovementBaseUtility::UseRelativeLocation(P->GetMovementBase()) ||
+            Move->bJustTeleported ||
             Q.Num()<1 || Q.Last().Time!=L.Time || Q.Last().bTeleported) return Reject();
         const float Half=P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
         const float R=P->GetCapsuleComponent()->GetScaledCapsuleRadius();
         const bool Sliding=Q.Last().bFloorSliding;
         if (!FMath::IsFinite(Half) || !FMath::IsFinite(R) || R<=0.f || Half<R ||
             Q.Last().HalfHeight!=Half || Sliding!=bool(Move->bIsFloorSliding)) return Reject();
+        // A stalled runner may still report speed. Use the measured transform
+        // between packets, never a velocity projection or a client location.
+        const bool bBased=MovementBaseUtility::UseRelativeLocation(P->GetMovementBase());
+        if ((Gap>.050f || bBased) && !Sliding && ServerGap(P,Age,B.Center))
+        {
+            B.Pawn=P;
+            B.Height=Half;
+            B.Radius=R;
+            bStill=true;
+            if (Log)
+            {
+                ++Log->Still;
+                if (bTarget) ++Log->StillTarget;
+                if (!L.Velocity.IsZero()) ++Log->SameMoving;
+            }
+            return true;
+        }
+        if (bBased) return Reject();
         // A slow or paused client may leave a hole AFTER the newest move.
         // Hold an established, motionless pawn on static ground. Use the
         // same proof for targets and blockers, so an idle bystander still
@@ -421,7 +439,8 @@ namespace NCFrameShot
                 if (O.Mode==4 || O.Mode==5)
                 {
                     if (bMoving && (Occludes(Eyes[0],Entry,B) || Occludes(Eyes[1],Entry,B))) ++O.MovingBlocked;
-                    if (bTargetValid && ClearUnknown4(P,O.Age,Eyes[0],Eyes[1],Entry))
+                    if (bTargetValid && (ClearUnknown4(P,O.Age,Eyes[0],Eyes[1],Entry) ||
+                        (O.Mode==5 && RemoteBlockerClear(S.Weapon,P,O.Age,O.From,Entry,Eyes[0],Eyes[1],O.TraceRadius))))
                     {
                         ++O.Culled;
                         continue;

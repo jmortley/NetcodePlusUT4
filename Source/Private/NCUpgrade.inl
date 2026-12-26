@@ -5,7 +5,12 @@ static float NCFrameHeadRadius(AUTPlusSniper* W, AUTCharacter* P, bool bSlide)
     return P->HeadRadius*P->HeadScale*(bSlide ? W->RunningHeadshotScale : W->GetHeadshotScale(P));
 }
 
-// Retry a marginal miss only for a confirmed + rifle head claim. The body
+static TAutoConsoleVariable<float> CVarNCHeadCorrectionMax(
+    TEXT("ncp.HeadCorrectionMax"),5.f,
+    TEXT("Server maximum head centre correction for confirmed sniper-family head claims (uu, 0 disables, capped at 6)."),
+    ECVF_Default);
+
+// Retry a marginal miss for a confirmed AUTPlusSniper family head claim. The body
 // epoch, weapon radius and shot ray are server-owned. Do not use the world
 // location from the client or let a body-only shot request a bonus.
 static bool NCAdjustedRifleHead(const NCFrameShot::FScope& S, AUTPlusSniper* W,
@@ -15,21 +20,21 @@ static bool NCAdjustedRifleHead(const NCFrameShot::FScope& S, AUTPlusSniper* W,
     if (!W || !S.bClaim || S.Claim.Get()!=Target) return false;
     if (S.bView && (!S.Decision->Offer.bClaim || S.Decision->Offer.Claim.Get()!=Target))
         return false;
-    static const FName SniperName(TEXT("UTNPSniper_C"));
-    static const FName LightningName(TEXT("UTNPLightningGun_C"));
-    const FName WeaponName=W->GetClass()->GetFName();
-    if (WeaponName!=SniperName && WeaponName!=LightningName) return false;
+    // W comes from Cast<AUTPlusSniper>. Include native and Blueprint descendants.
+    const float Limit=CVarNCHeadCorrectionMax.GetValueOnGameThread();
+    if (!FMath::IsFinite(Limit) || Limit<=0.f) return false;
     // Never read a rejected offer. The ordinary path retains the server
     // eyes and requires its own head report on the accepted body claim.
     const FVector Off=S.bView ? S.Decision->Offer.Head : S.Decision->OrdinaryHead;
-    if (Off.IsZero() || Off.ContainsNaN() || FMath::Abs(Off.X)>22.f ||
-        FMath::Abs(Off.Y)>22.f || Off.Z<Body.Height-45.f || Off.Z>Body.Height-5.f)
+    float Low, High, XY;
+    if (!NCGetHeadCorrectionBand(Low,High,XY) || Off.IsZero() || Off.ContainsNaN() ||
+        FMath::Abs(Off.X)>XY || FMath::Abs(Off.Y)>XY || Off.Z<Body.Height-Low || Off.Z>Body.Height-High)
         return false;
     const FVector Seen=Body.Center+Off;
     const float Along=FVector::DotProduct(Seen-From,Direction);
     if (Along<=0.f || FVector::DistSquared(Seen,From+Along*Direction)>=Radius*Radius)
         return false;
-    Center+=(Seen-Center).GetClampedToMaxSize(4.f);
+    Center+=(Seen-Center).GetClampedToMaxSize(FMath::Min(Limit,6.f));
     return !Center.ContainsNaN();
 }
 
@@ -159,7 +164,12 @@ bool NCFrameValidateUpgrade(AUTWeaponFix* W, AUTCharacter* Target, bool bCandida
                       ReadBody4(P,O.Age,Other,bOtherStill,bOtherMoving)))
         {
             // A head can extend beyond the XY footprint of the capsule.
-            if (!bTrySlide && ClearUnknown4(P,O.Age,A,B,Entry)) { ++Skipped; continue; }
+            if (!bTrySlide && (ClearUnknown4(P,O.Age,A,B,Entry) ||
+                (bFive && RemoteBlockerClear(W,P,O.Age,O.From,Entry,A,B,O.TraceRadius))))
+            {
+                ++Skipped;
+                continue;
+            }
             Blocker=P;
             return Finish(false,TEXT("blocker_history"));
         }

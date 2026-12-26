@@ -34,6 +34,8 @@ struct FBoundSample
 {
     FBaseStamp Base;
     double At=0.;
+    float GameTime=0.f,MoveTime=0.f,Height=0.f;
+    bool bPose=false;
     FVector Actual=FVector::ZeroVector,Net=FVector::ZeroVector;
     float Radius=0.f;
     uint32 Key=0;
@@ -48,7 +50,8 @@ struct FBounds
     static const int32 Cap=112;
     TArray<FBoundSample> Ring;
     const FBoundSample& Get(int32 I)const {return Ring[(Cursor+Cap-I)%Cap];}
-    void Record(ATeamArenaCharacter* P,UNetDriver* D,double Now,uint32 K)
+    void Record(ATeamArenaCharacter* P,UNetDriver* D,double Now,uint32 K,
+                float GameTime,bool bPose)
     {
         auto* C=P->GetCapsuleComponent();
         const bool Same=Num && Player.Get()==P->PlayerState && Id==P->PlayerState->PlayerId &&
@@ -65,6 +68,10 @@ struct FBounds
         if(Num<Cap)++Num;
         FBoundSample& A=Ring[Cursor];
         A.At=Now; A.Key=K; A.Actual=P->GetActorLocation();
+        A.GameTime=GameTime;
+        A.MoveTime=P->SavedPositions.Num()?P->SavedPositions.Last().Time:0.f;
+        A.Height=C->GetScaledCapsuleHalfHeight();
+        A.bPose=bPose;
         A.Base.Capture(P);
         A.Net=P->UTReplicatedMovement.Location; A.Radius=C->GetScaledCapsuleRadius();
         A.Sent.Reset();
@@ -79,6 +86,70 @@ struct FBounds
         }
     }
 };
+
+// Between client moves, use actual server ticks in world time. A reported
+// velocity does not move the capsule. A vertical lift may, but only interpolate
+// between measured endpoints on the same base with the same local pose.
+static bool ReadGapSample(const FBounds& H,ATeamArenaCharacter* P,float Now,
+                          float At,float LastMove,FVector& Center)
+{
+    if(!P || !H.Num || !P->PlayerState || H.Player.Get()!=P->PlayerState ||
+       H.Id!=P->PlayerState->PlayerId || !P->GetCapsuleComponent() ||
+       H.Capsule.Get()!=P->GetCapsuleComponent() || P->IsRagdoll() ||
+       !FMath::IsFinite(Now) || !FMath::IsFinite(At) || !FMath::IsFinite(LastMove) ||
+       !(LastMove<At && At<Now) || Now-At>.2501f || !P->SavedPositions.Num())return false;
+    const auto& Last=P->SavedPositions.Last();
+    if(Last.Time!=LastMove || Last.bTeleported || Last.Position.ContainsNaN())return false;
+    const float R=P->GetCapsuleComponent()->GetScaledCapsuleRadius();
+    const float Half=P->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+    if(!FMath::IsFinite(R) || !FMath::IsFinite(Half) || R<=0.f || Half<R)return false;
+    FBaseStamp Base;
+    Base.Capture(P);
+    const FVector Here=P->GetActorLocation();
+    if(!Base.bValid || Here.ContainsNaN())return false;
+    FVector Local=Here-Base.Origin;
+    if(Base.bBased)
+    {
+        if(!Base.Platform.IsValid() || Base.Platform.Get()!=P->GetMovementBase() ||
+           (Here-Last.Position).SizeSquared2D()>.01f)return false;
+        // A packet can run after the base tick but before based movement.
+        // If the capsule is still exactly at the last measured position,
+        // use that sample's base for the local offset. Never advance the pawn.
+        const auto& Latest=H.Get(0);
+        if((Here-Latest.Actual).IsZero())
+        {
+            if(FVector::DistSquared(Base.Origin,Latest.Base.Origin)>FMath::Square(96.f))return false;
+            Local=Here-Latest.Base.Origin;
+        }
+    }
+    else if(!(Here-Last.Position).IsZero())return false;
+    FVector Newer=Here;
+    float End=Now;
+    for(int32 I=0;I<H.Num;++I)
+    {
+        const auto& S=H.Get(I);
+        if(!S.bPose || !S.Base.bValid || S.Base.bBased!=Base.bBased ||
+           !FMath::IsFinite(S.GameTime) || S.GameTime<LastMove || S.MoveTime!=LastMove ||
+           S.GameTime>End || End-S.GameTime>.060f || S.Radius!=R || S.Height!=Half ||
+           S.Actual.ContainsNaN())return false;
+        if(Base.bBased)
+        {
+            if(S.Base.Platform!=Base.Platform || !S.Base.Rotation.Equals(Base.Rotation,1.e-5f) ||
+               (S.Base.Origin-Base.Origin).SizeSquared2D()>.01f ||
+               FVector::DistSquared(S.Actual-S.Base.Origin,Local)>.01f ||
+               FVector::DistSquared(S.Actual,Newer)>FMath::Square(96.f))return false;
+        }
+        else if(!(S.Actual-Here).IsZero())return false;
+        if(S.GameTime<=At)
+        {
+            Center=S.Actual+(Newer-S.Actual)*((At-S.GameTime)/(End-S.GameTime));
+            return !Center.ContainsNaN();
+        }
+        End=S.GameTime;
+        Newer=S.Actual;
+    }
+    return false;
+}
 
 // The lane proof must cover the largest padding the qualified body trace
 // can actually use. The server supplies the measured RTT in milliseconds.
@@ -120,7 +191,7 @@ struct FLane
 };
 
 static bool OffLane(const FBounds& H,const FLane& L,AUTCharacter* P,AUTWeaponFix* W,
-                    double Now,float& Clearance)
+                    double Now,float& Clearance,float RequiredTime=BIG_NUMBER)
 {
     if(!L.bValid || !P || !P->IsA<ATeamArenaCharacter>() || !P->PlayerState ||
        !P->UTCharacterMovement || !P->GetCapsuleComponent() || P->IsRagdoll() ||
@@ -166,13 +237,16 @@ static bool OffLane(const FBounds& H,const FLane& L,AUTCharacter* P,AUTWeaponFix
     for(int32 I=0;I<H.Num;++I)
     {
         const FBoundSample& A=H.Get(I);
+        if(RequiredTime!=BIG_NUMBER && (!FMath::IsFinite(RequiredTime) ||
+           !FMath::IsFinite(A.GameTime) || A.GameTime<=0.f ||
+           (I>0 && A.GameTime>H.Get(I-1).GameTime)))return false;
         if(!FMath::IsFinite(A.Radius) || A.Radius<=0.f || !Add(A.Actual) || !Add(A.Net) ||
            !AddBase(A.Base))return false;
         R=FMath::Max(R,A.Radius);
         // Include the first sample preceding the entire possible token window.
-        if(Now-A.At>=.250){Complete=true;break;}
+        if(Now-A.At>=.250 && A.GameTime<=RequiredTime){Complete=true;break;}
     }
-    if(!Complete && (!H.bBirth || H.Num==FBounds::Cap))return false;
+    if(!Complete && (RequiredTime!=BIG_NUMBER || !H.bBirth || H.Num==FBounds::Cap))return false;
     // Saved movement can include several moves within one flush. Include both
     // endpoints of every warp rather than interpolating across a discontinuity.
     const auto& Moves=P->SavedPositions;
