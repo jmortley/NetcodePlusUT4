@@ -28,6 +28,12 @@
 #include "RHIStaticStates.h"
 #include "RenderingThread.h"
 #include "SceneView.h"
+#include "ElimPlusOvertime.h"
+
+static TAutoConsoleVariable<int32> CVarElimBeaconDebug(
+	TEXT("ncp.ElimBeaconDebug"), 0, TEXT("Log ElimPlus overtime sweeps and active marker counts."));
+static TAutoConsoleVariable<int32> CVarElimBeaconCount(
+	TEXT("ncp.ElimBeaconCount"), 0, TEXT("Active ElimPlus overtime markers while debugging."), ECVF_ReadOnly);
 #endif
 
 namespace
@@ -43,6 +49,19 @@ namespace
 		}
 		const int32 PeriodsToSkip = FMath::FloorToInt((Now - Deadline) / Interval) + 1;
 		return Deadline + float(PeriodsToSkip) * Interval;
+	}
+
+	// ElimPlus uses the replicated Blueprint round clock, not the match timer.
+	int32 ElimRoundSeconds(AUTGameState* GS)
+	{
+		static TWeakObjectPtr<UClass> ClockClass;
+		static UIntProperty* Property = nullptr;
+		if (ClockClass.Get() != GS->GetClass())
+		{
+			ClockClass = GS->GetClass();
+			Property = FindField<UIntProperty>(GS->GetClass(), TEXT("RoundSecondsRemaining"));
+		}
+		return Property ? Property->GetPropertyValue_InContainer(GS) : -1;
 	}
 
 	bool IsBetaRosterPreviewState(FName State)
@@ -687,6 +706,8 @@ void AElimPlusHUD::NotifyMatchStateChange()
 {
 	Super::NotifyMatchStateChange();
 #if !UE_SERVER
+	OvertimeScan.Reset();
+	if (CVarElimBeaconCount.GetValueOnGameThread()) CVarElimBeaconCount->Set(0, ECVF_SetByCode);
 	// Replication can advance while the window is minimized and PostRender is idle.
 	if (RoundView.IsValid())
 	{
@@ -811,6 +832,21 @@ void AElimPlusHUD::DrawHUD()
 
 	// Auto post-match screenshot (shared; waits for the instant replay to end + the scoreboard to settle).
 	NCPlusHUDDrawCall::ServicePostMatchScreenshot(this, PostMatchScreenshotStable, bPostMatchScreenshotTaken);
+#if !UE_SERVER
+	// Continue updating behind the scoreboard. Reopening the HUD must never
+	// restart the sweep or move a marker that was already detached.
+	AUTGameState* Clock = GetWorld()->GetGameState<AUTGameState>();
+	if (!OvertimeScan.IsValid()) OvertimeScan = MakeShareable(new FElimPlusOvertimeScan());
+	const bool bDebug = CVarElimBeaconDebug.GetValueOnGameThread() != 0;
+	const int32 Active = OvertimeScan->Update(Clock, Clock ? ElimRoundSeconds(Clock) : -1,
+		UTPlayerOwner ? UTPlayerOwner->GetPawn() : nullptr,
+		bRenderCustomHUD && !ScoreboardIsUp() ? Canvas : nullptr, bDebug);
+	if ((bDebug ? Active : 0) != CVarElimBeaconCount.GetValueOnGameThread())
+	{
+		CVarElimBeaconCount->Set(bDebug ? Active : 0, ECVF_SetByCode);
+		if (bDebug) UE_LOG(LogTemp, Warning, TEXT("[ElimBeacon] active=%d t=%.3f"), Active, GetWorld()->GetTimeSeconds());
+	}
+#endif
 	if (!bRenderCustomHUD) return;
 
 	// Guard: Canvas or fonts may be null during Slate UI overlays
@@ -1548,20 +1584,7 @@ void AElimPlusHUD::DrawTeamScoreBar(AUTGameState* GS)
 			TeamCardCounts[0], TeamCardCounts[1],
 			PortraitAliases[0], PortraitAliases[1], Geometry))
 		{
-			int32 RoundTime = -1;
-			static UClass* BetaClockClass = nullptr;
-			static UIntProperty* BetaClockProperty = nullptr;
-			UClass* GSClass = GS->GetClass();
-			if (BetaClockClass != GSClass)
-			{
-				BetaClockClass = GSClass;
-				BetaClockProperty = FindField<UIntProperty>(
-					GSClass, TEXT("RoundSecondsRemaining"));
-			}
-			if (BetaClockProperty)
-			{
-				RoundTime = BetaClockProperty->GetPropertyValue_InContainer(GS);
-			}
+			const int32 RoundTime = ElimRoundSeconds(GS);
 
 			FNCPlusBetaTopBarCore Core;
 			Core.LeftScore = Score0;
@@ -1662,24 +1685,8 @@ void AElimPlusHUD::DrawTeamScoreBar(AUTGameState* GS)
 	NCPlusHUDDrawCall::DrawResolvedText(Canvas, TeamNameFont, ResolvedText, RightBarX + 8.f * RenderScale,
 		TopY + (BarHeight - YL) * 0.5f, FontScale, FontScale, Canvas->DrawColor);
 
-	// Round Clock — read RoundSecondsRemaining from BP GameState via reflection.
-	// Static cache: FindField walks the class hierarchy and was running every
-	// frame; (GameState class, property name) is immutable so a one-shot
-	// resolution is enough.
 	const float ClockY = TopY + BarHeight + 2.f * RenderScale;
-	int32 RoundTime = -1;
-	static UClass* CachedRoundCls = nullptr;
-	static UIntProperty* CachedRoundProp = nullptr;
-	UClass* GSCls = GS->GetClass();
-	if (CachedRoundCls != GSCls)
-	{
-		CachedRoundCls  = GSCls;
-		CachedRoundProp = FindField<UIntProperty>(GSCls, TEXT("RoundSecondsRemaining"));
-	}
-	if (CachedRoundProp)
-	{
-		RoundTime = CachedRoundProp->GetPropertyValue_InContainer(GS);
-	}
+	const int32 RoundTime = ElimRoundSeconds(GS);
 
 	const float RoundClockScale = RenderScale * 1.1f * ScoreScale * FontExtraScale;
 	if (RoundTime >= 0)

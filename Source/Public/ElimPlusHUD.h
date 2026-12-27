@@ -106,6 +106,7 @@ class NETCODEPLUS_API AElimPlusHUD : public AUTHUD
 
 private:
 	TSharedPtr<struct FElimPlusRoundView, ESPMode::ThreadSafe> RoundView;
+	TSharedPtr<struct FElimPlusOvertimeScan> OvertimeScan;
 
 	/** Cache roster/order and remote presentation at 120 Hz. The local player is
 	 * refreshed every render frame, as are all Canvas animation/draw calculations. */
