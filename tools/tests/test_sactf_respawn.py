@@ -1,7 +1,7 @@
 """Execute the real saCTF respawn policy and stock countdown methods without UBT.
 
-Checks mode isolation, Blueprint/mutator inheritance, warmup -> live -> death,
-and server authority. Network delivery and the cooked BP still need a playtest.
+Checks mode isolation, Blueprint/mutator inheritance, repeated warmup deaths,
+restart failure, warmup -> live -> death, overtime and server authority.
 """
 import os
 from pathlib import Path
@@ -54,12 +54,46 @@ struct AUTGameState : UObject {
     void ForceNetUpdate() { ++NetUpdates; }
 };
 struct AGameSession { int MaxPlayers=10; };
-struct ANCPlusCTFGameMode : AUTGameMode {
+struct AController {
+    APlayerState* PlayerState;
+    bool Pawn=false;
+    bool GetPawn() const { return Pawn; }
+};
+struct APawn {};
+struct UDamageType {};
+template<class T> using TSubclassOf=T*;
+namespace MatchState { enum Value { WaitingToStart, InProgress, InOvertime }; }
+struct FStockCTF : AUTGameMode {
+    MatchState::Value State=MatchState::WaitingToStart;
+    MatchState::Value GetMatchState() const { return State; }
+    bool bIsInstagib=false,SpawnOK=true;
+    int Kills=0,Restarts=0;
+    void Killed(AController*, AController* dead, APawn*, UDamageType*) {
+        ++Kills;
+        if(!dead) return;
+        dead->Pawn=false;
+        auto ps=Cast<AUTPlayerState>(dead->PlayerState);
+        if(!ps) return;
+        if(State==MatchState::WaitingToStart) {
+            ps->RespawnWaitTime=bIsInstagib ? 1.f : 2.f;
+            ps->OnRespawnWaitReceived();
+        } else ps->OnDeathsReceived();
+    }
+    void RestartPlayer(AController* player) {
+        ++Restarts;
+        if(player) player->Pawn=SpawnOK;
+    }
+};
+struct ANCPlusCTFGameMode : FStockCTF {
+    using Super=FStockCTF;
     AUTGameState* CTFGameState=nullptr;
     AGameSession* GameSession=nullptr;
     int CTFSmallGameMaxPlayers=2;
     float CTFRespawnWait=1.5f,CTFRespawnWaitSmall=1.f,RespawnWaitTime=2.f;
-    bool bIsInstagib=false;
+    void InitWarmup();
+    void Killed(AController*,AController*,APawn*,TSubclassOf<UDamageType>);
+    void RestartPlayer(AController*);
+    void UpdateSACTFWarmupWait(AController*,bool);
     void ApplyRegulationRespawnWait();
 };
 '''
@@ -88,6 +122,49 @@ struct Fixture {
     }
 };
 int main() {
+    for(int variant:{0,1,2}) {
+        Fixture f;
+        if(variant==1) f.Game.Class=&f.DerivedSA;
+        if(variant==2) { f.Game.Class=&f.CT;f.Game.Objects["BaseMutator"]=&f.SaMutator; }
+        f.Game.RespawnWaitTime=4.f; // Simulate an earlier URL override.
+        f.Game.InitWarmup();
+        AController pc{&f.Fresh,true};
+        Check(f.State.RespawnWaitTime==1.f,"saCTF warmup must publish 1s before first death");
+        for(int i=1;i<=2;++i) {
+            f.Game.Killed(nullptr,&pc,nullptr,nullptr);
+            Check(f.Game.Kills==i && f.State.GetRespawnWaitTimeFor(&f.Fresh)==1.f,
+                "controller freeze must see the corrected delay after Super::Killed");
+            Check(f.Fresh.RespawnTime==1.f && f.Fresh.ForceRespawnTime==6.f &&
+                  f.Fresh.RespawnWaitTime==1.f && f.Fresh.NetUpdates==2*i-1,
+                  "server countdown, forced wait and owning client notification");
+            f.Game.SpawnOK=false;f.Game.RestartPlayer(&pc);
+            Check(f.Fresh.RespawnWaitTime==1.f && !pc.Pawn,"failed restart must retain the wait");
+            f.Fresh.RespawnTime=0.f;
+            f.Game.SpawnOK=true;f.Game.RestartPlayer(&pc);
+            Check(pc.Pawn && f.Fresh.RespawnWaitTime==0.f && f.Fresh.RespawnTime==0.f &&
+                  f.Fresh.NetUpdates==2*i,"successful restart rearms next warmup death");
+        }
+        f.Game.Killed(nullptr,&pc,nullptr,nullptr);
+        f.Game.State=MatchState::InProgress;
+        f.Game.ApplyRegulationRespawnWait();
+        Check(f.Fresh.RespawnWaitTime==0.f && f.Fresh.RespawnTime==1.f,"start during warmup death");
+        f.Game.State=MatchState::InOvertime;
+        f.State.RespawnWaitTime=2.5f;
+        f.Game.Killed(nullptr,&pc,nullptr,nullptr);
+        Check(f.Fresh.RespawnTime==2.5f && f.Fresh.RespawnWaitTime==0.f,"preserve overtime");
+    }
+    for(int mode:{0,1,2}) {
+        Fixture f;
+        f.Game.Class=mode==0?&f.CT:mode==1?&f.IC:&f.SA;
+        f.Game.bIsInstagib=mode==1; f.Game.Authority=mode!=2;
+        f.Game.RespawnWaitTime=3.f;
+        f.Game.InitWarmup();
+        AController pc{&f.Fresh,true};
+        f.Game.Killed(nullptr,&pc,nullptr,nullptr);
+        f.Game.RestartPlayer(&pc);
+        Check(f.State.RespawnWaitTime==3.f && f.Fresh.RespawnWaitTime==(mode==1?1.f:2.f)
+              && f.Fresh.NetUpdates==0,"other modes and non-authority keep stock behavior");
+    }
     for(int capacity:{2,4,10,32}) {
         Fixture f;f.Session.MaxPlayers=capacity;
         f.Game.CTFRespawnWait=4.5f;f.Game.CTFRespawnWaitSmall=3.f;
@@ -158,6 +235,12 @@ class SACTFRespawnTests(unittest.TestCase):
         stock = PLUGIN.parents[1] / 'Source/UnrealTournament/Private'
         ps = (stock / 'UTPlayerState.cpp').read_text()
         gs = (stock / 'UTGameState.cpp').read_text()
+        init = native_function(mode, 'void ANCPlusCTFGameMode::InitGame(')
+        warm = native_function(init, 'if (NCSACTFPickupOpening::IsSACTF(this))')
+        self.assertLess(init.index('Super::InitGame('), init.index(warm))
+        # Use the production restart guard and post-spawn callback, omitting only diagnostics.
+        restart = native_function(mode, 'void ANCPlusCTFGameMode::RestartPlayer(')
+        restart = restart.split('// Optional spawn diagnostics')[0] + '}'
         code = '\n'.join([
             native_function(pickup, 'bool HasClassPath('),
             native_function(pickup, 'UObject* ReadObject('),
@@ -165,6 +248,11 @@ class SACTFRespawnTests(unittest.TestCase):
             native_function(gs, 'float AUTGameState::GetRespawnWaitTimeFor('),
             native_function(ps, 'void AUTPlayerState::OnRespawnWaitReceived()'),
             native_function(ps, 'void AUTPlayerState::OnDeathsReceived()'),
+            'void ANCPlusCTFGameMode::InitWarmup() {' + warm +
+            ' CTFGameState->SetRespawnWaitTime(RespawnWaitTime); }',
+            native_function(mode, 'void ANCPlusCTFGameMode::UpdateSACTFWarmupWait('),
+            native_function(mode, 'void ANCPlusCTFGameMode::Killed('),
+            restart,
             native_function(mode, 'void ANCPlusCTFGameMode::ApplyRegulationRespawnWait()'),
         ])
         with tempfile.TemporaryDirectory(prefix='sactf-respawn-') as temp:

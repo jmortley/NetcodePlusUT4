@@ -1269,6 +1269,7 @@ Limits in this build:
   team's start. Set `ncp.WarmupSpawns 0` on your client while you inspect.
 - **Client build.** An admin on a client older than this build sees no markers.
 
-saCTF and iCTF now use a fixed 1-second regulation respawn wait at first live
-start, clearing the stale per-player warmup delay at that transition. Ordinary
-weapon CTF keeps its configured size-based delays. Overtime rules are unchanged.
+saCTF uses a fixed 1-second minimum respawn wait in warmup and regulation.
+iCTF keeps its existing warmup behavior and uses 1 second in regulation.
+Ordinary weapon CTF keeps its configured size-based delays. Overtime and
+forced respawn timing are separate.

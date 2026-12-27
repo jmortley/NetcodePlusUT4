@@ -260,6 +260,7 @@ class NETCODEPLUS_API ANCPlusCTFGameMode : public AUTCTFBaseGame
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void PostLogin(APlayerController* NewPlayer) override;
+	virtual void Killed(AController* Killer, AController* KilledPlayer, APawn* KilledPawn, TSubclassOf<UDamageType> DamageType) override;
 	virtual bool ReadyToStartMatch_Implementation() override;
 	virtual void Logout(AController* Exiting) override;
 
@@ -514,6 +515,9 @@ class NETCODEPLUS_API ANCPlusCTFGameMode : public AUTCTFBaseGame
 	virtual void GetGood() override;
 
 protected:
+
+	/** Keep the per-player warmup countdown in sync with the saCTF game wait. */
+	void UpdateSACTFWarmupWait(AController* Player, bool bDied);
 
 	/** First live start only: saCTF/iCTF use 1s and discard their warmup player delays. */
 	void ApplyRegulationRespawnWait();

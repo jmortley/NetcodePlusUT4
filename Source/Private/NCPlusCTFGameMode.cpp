@@ -128,6 +128,12 @@ ANCPlusCTFGameMode::ANCPlusCTFGameMode(const FObjectInitializer& ObjectInitializ
 void ANCPlusCTFGameMode::InitGame(const FString& MapName, const FString& Options, FString& ErrorMessage)
 {
 	Super::InitGame(MapName, Options, ErrorMessage);
+	// Stock has parsed the URL and installed the mutators. InitGameState copies
+	// this wait into the replicated GameState before the first warmup spawn.
+	if (NCSACTFPickupOpening::IsSACTF(this))
+	{
+		RespawnWaitTime = 1.f;
+	}
 	NCReadyUp::Initialize(this);
 	// Auto-pause must be configured before a locked ready countdown can begin.
 	// The remaining perf values are harmless to load here and are consumed once
@@ -1935,6 +1941,10 @@ void ANCPlusCTFGameMode::RestartPlayer(AController* NewPlayer)
 	}
 
 	Super::RestartPlayer(NewPlayer);
+	if (NewPlayer && NewPlayer->GetPawn())
+	{
+		UpdateSACTFWarmupWait(NewPlayer, false);
+	}
 
 	// Optional spawn diagnostics — gated to LIVE match and reporting the PAWN's
 	// actual world location. Warning verbosity survives Shipping when an admin opts in.
@@ -3894,6 +3904,30 @@ void ANCPlusCTFGameMode::PickMostCoolMoments(bool bClearCoolMoments, int32 CoolM
 }
 
 // ── Match State Handlers ─────────────────────────────────────────────
+
+void ANCPlusCTFGameMode::Killed(AController* Killer, AController* KilledPlayer, APawn* KilledPawn, TSubclassOf<UDamageType> DamageType)
+{
+	Super::Killed(Killer, KilledPlayer, KilledPawn, DamageType);
+	// Stock assigns a two-second player wait during warmup. Correct it before
+	// PawnPendingDestroy starts the controller's unfreeze timer.
+	UpdateSACTFWarmupWait(KilledPlayer, true);
+}
+
+void ANCPlusCTFGameMode::UpdateSACTFWarmupWait(AController* Player, bool bDied)
+{
+	if (!Player || GetMatchState() != MatchState::WaitingToStart || !NCSACTFPickupOpening::IsSACTF(this)) { return; }
+
+	AUTPlayerState* PS = Cast<AUTPlayerState>(Player->PlayerState);
+	UFloatProperty* Wait = NCPlusReflection::FindCachedProperty<UFloatProperty>(PS, TEXT("RespawnWaitTime"));
+	if (!Wait) { return; }
+
+	// Warmup kills don't increment Deaths. Clear the override on a successful
+	// spawn so the next death can trigger the client's wait RepNotify again.
+	if (!bDied && Wait->GetPropertyValue_InContainer(PS) == 0.f) { return; }
+	Wait->SetPropertyValue_InContainer(PS, bDied ? RespawnWaitTime : 0.f);
+	if (bDied) { PS->OnRespawnWaitReceived(); }
+	PS->ForceNetUpdate();
+}
 
 void ANCPlusCTFGameMode::ApplyRegulationRespawnWait()
 {
