@@ -30,6 +30,16 @@ struct FBaseStamp
             !Relative.ContainsNaN() && !Rep.ContainsNaN();
     }
 };
+// Only the first flush after a witnessed spawn may use this record.
+// An observed birth never restores a truncated interpolation track.
+struct FBirth
+{
+    TWeakObjectPtr<UNetDriver> Driver;
+    TWeakObjectPtr<UCapsuleComponent> Capsule;
+    FVector Origin=FVector::ZeroVector;
+    float Radius=0.f, Creation=0.f;
+    double At=0.;
+};
 struct FBoundSample
 {
     FBaseStamp Base;
@@ -47,11 +57,16 @@ struct FBounds
     TWeakObjectPtr<UCapsuleComponent> Capsule;
     int32 Id=INDEX_NONE,Cursor=-1,Num=0;
     bool bBirth=false;
+    FBirth Witness;
     static const int32 Cap=112;
     TArray<FBoundSample> Ring;
+    // A replay can gather a new movement before a particular game channel
+    // runs. Remember skipped channels only until their FIRST evaluation.
+    TArray<TWeakObjectPtr<UActorChannel>,TInlineAllocator<10>> Pending;
+    double PendingSince=0.;
     const FBoundSample& Get(int32 I)const {return Ring[(Cursor+Cap-I)%Cap];}
     void Record(ATeamArenaCharacter* P,UNetDriver* D,double Now,uint32 K,
-                float GameTime,bool bPose)
+                float GameTime,bool bPose,const FBirth* Born)
     {
         auto* C=P->GetCapsuleComponent();
         const bool Same=Num && Player.Get()==P->PlayerState && Id==P->PlayerState->PlayerId &&
@@ -59,6 +74,11 @@ struct FBounds
         if(!Same)
         {
             bBirth=!Num && P->GetGameTimeSinceCreation()==0.f;
+            Witness=FBirth();
+            if(!Num && !bBirth && Born && Born->Driver.Get()==D && Born->Capsule.Get()==C &&
+               Born->Creation==P->CreationTime && Now>=Born->At && Now-Born->At<=.060 &&
+               GameTime>=Born->Creation && GameTime-Born->Creation<=.060f)
+                Witness=*Born;
             Player=P->PlayerState; Id=P->PlayerState->PlayerId; Capsule=C;
             Num=0; Cursor=-1;
         }
@@ -75,14 +95,45 @@ struct FBounds
         A.Base.Capture(P);
         A.Net=P->UTReplicatedMovement.Location; A.Radius=C->GetScaledCapsuleRadius();
         A.Sent.Reset();
-        if(!Change)return;
+        if(!Change)
+        {
+            if(!Pending.Num())return;
+            if(Now-PendingSince>.060){Pending.Reset();return;}
+            for(int32 I=Pending.Num()-1;I>=0;--I)
+            {
+                UActorChannel* Ch=Pending[I].Get();
+                UNetConnection* Conn=Ch?Ch->Connection:nullptr;
+                if(Conn && Conn->Driver==D && Ch->Actor==P &&
+                   Conn->ActorChannels.FindRef(P)==Ch && Ch->ActorReplicator)
+                {
+                    if(Ch->LastUpdateTime!=double(D->Time))continue;
+                    // Never use a later unrelated write after an empty pass.
+                    if(!Ch->ActorReplicator->bLastUpdateEmpty)
+                    {
+                        // Require a recent different key on this exact channel.
+                        // An unsent intermediate change cannot re-date an old key.
+                        for(int32 J=1;J<Num && Now-Get(J).At<=.060;++J)
+                        {
+                            const auto& Prev=Get(J);
+                            if(!Prev.Sent.Contains(Pending[I]))continue;
+                            if(Prev.Key!=K)A.Sent.Add(Ch);
+                            break;
+                        }
+                    }
+                }
+                Pending.RemoveAtSwap(I,1,false);
+            }
+            return;
+        }
+        Pending.Reset();
+        PendingSince=Now;
         for(UNetConnection* Conn:D->ClientConnections)
         {
             if(!Conn || !Conn->Driver)continue;
             auto* Ch=Conn->ActorChannels.FindRef(P);
-            if(Ch && Ch->Actor==P && Ch->LastUpdateTime==double(Conn->Driver->Time) &&
-               Ch->ActorReplicator && !Ch->ActorReplicator->bLastUpdateEmpty)
-                A.Sent.Add(Ch);
+            if(!Ch || Ch->Actor!=P || !Ch->ActorReplicator || Conn->Driver!=D)continue;
+            if(Ch->LastUpdateTime!=double(D->Time))Pending.Add(Ch);
+            else if(!Ch->ActorReplicator->bLastUpdateEmpty)A.Sent.Add(Ch);
         }
     }
 };
@@ -190,8 +241,12 @@ struct FLane
     }
 };
 
-static bool OffLane(const FBounds& H,const FLane& L,AUTCharacter* P,AUTWeaponFix* W,
-                    double Now,float& Clearance,float RequiredTime=BIG_NUMBER)
+struct FRange
+{
+    double Lower=0.,Upper=0.;
+};
+static bool BoundsRange(const FBounds& H,const FLane& L,AUTCharacter* P,AUTWeaponFix* W,
+                        double Now,float& Clearance,float RequiredTime,FRange* Range)
 {
     if(!L.bValid || !P || !P->IsA<ATeamArenaCharacter>() || !P->PlayerState ||
        !P->UTCharacterMovement || !P->GetCapsuleComponent() || P->IsRagdoll() ||
@@ -246,7 +301,20 @@ static bool OffLane(const FBounds& H,const FLane& L,AUTCharacter* P,AUTWeaponFix
         // Include the first sample preceding the entire possible token window.
         if(Now-A.At>=.250 && A.GameTime<=RequiredTime){Complete=true;break;}
     }
-    if(!Complete && (RequiredTime!=BIG_NUMBER || !H.bBirth || H.Num==FBounds::Cap))return false;
+    if(!Complete)
+    {
+        if(RequiredTime!=BIG_NUMBER || H.Num==FBounds::Cap)return false;
+        if(!H.bBirth)
+        {
+            // Cover the spawn endpoint as well as all later actual,
+            // replicated, base-relative and saved movement endpoints.
+            const auto& S=H.Witness;
+            if(!S.Driver.IsValid() || !P->GetWorld() || S.Driver.Get()!=P->GetWorld()->GetNetDriver() ||
+               S.Capsule!=H.Capsule || S.Creation!=P->CreationTime ||
+               S.Radius<=0.f || !FMath::IsFinite(S.Radius) || !Add(S.Origin))return false;
+            R=FMath::Max(R,S.Radius);
+        }
+    }
     // Saved movement can include several moves within one flush. Include both
     // endpoints of every warp rather than interpolating across a discontinuity.
     const auto& Moves=P->SavedPositions;
@@ -256,8 +324,20 @@ static bool OffLane(const FBounds& H,const FLane& L,AUTCharacter* P,AUTWeaponFix
         if(!Add(Moves[I].Position))return false;
         if(Moves.Last().Time-Moves[I].Time>=.250f)break;
     }
+    if(Range)
+    {
+        Range->Lower=Min-R-L.Pad;
+        Range->Upper=Max+R+L.Pad;
+        return FMath::IsFinite(Range->Lower) && FMath::IsFinite(Range->Upper);
+    }
     Clearance=float(FMath::Max(Min-L.Hi,L.Lo-Max))-R-L.Pad;
     return FMath::IsFinite(Clearance) && Clearance>0.f;
+}
+
+static bool OffLane(const FBounds& H,const FLane& L,AUTCharacter* P,AUTWeaponFix* W,
+                    double Now,float& Clearance,float RequiredTime=BIG_NUMBER)
+{
+    return BoundsRange(H,L,P,W,Now,Clearance,RequiredTime,nullptr);
 }
 
 // An off-lane exemption can excuse missing interpolation, never missing
@@ -273,7 +353,6 @@ static int32 VerifyOffLaneMark(const FBounds& H,const FBatch& B,UActorChannel* C
         const FBoundSample& A=H.Get(I);
         const double Age=Now-A.At;
         if(Age>.250)break;
-        if(I+1<H.Num && A.Key==H.Get(I+1).Key)continue;
         if(!A.Sent.Contains(TWeakObjectPtr<UActorChannel>(Channel)))continue;
         for(int32 M=0;M<B.Count;++M)
         {

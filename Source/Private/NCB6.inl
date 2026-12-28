@@ -11,7 +11,9 @@ namespace NCB6
         FVector Loc=FVector::ZeroVector,Vel=FVector::ZeroVector;
         float Radius=0.f,Height=0.f,Slide=0.f;
         bool bGround=false;
-        TArray<TWeakObjectPtr<UNetConnection>,TInlineAllocator<10>> Sent;
+        // Only populated on the first tick of a slide with a stale key.
+        TArray<TWeakObjectPtr<UActorChannel>,TInlineAllocator<4>> SkippedSlide;
+        TArray<TWeakObjectPtr<UActorChannel>,TInlineAllocator<10>> Sent;
     };
     struct FTrack
     {
@@ -28,7 +30,7 @@ namespace NCB6
             if(!Samples.Num()) Samples.SetNum(Capacity);
             Cursor=(Cursor+1)%Capacity;
             if(Num<Capacity) ++Num;
-            FSample& X=Samples[Cursor]; X.Sent.Reset(); return X;
+            FSample& X=Samples[Cursor]; X.Sent.Reset(); X.SkippedSlide.Reset(); return X;
         }
     };
     #include "NCB7Bounds.inl"
@@ -36,10 +38,30 @@ namespace NCB6
     {
         TMap<TWeakObjectPtr<AUTCharacter>,FTrack> Tracks;
         TMap<TWeakObjectPtr<AUTCharacter>,FBounds> Bounds;
-        FDelegateHandle Flush;
+        TMap<TWeakObjectPtr<AUTCharacter>,FBirth> Fresh;
+        FDelegateHandle Flush,Spawn;
     };
     static TMap<TWeakObjectPtr<UWorld>,FWorldData> Worlds;
     static FDelegateHandle Cleanup;
+
+    static void OnSpawn(AActor* Actor)
+    {
+        auto* P=Cast<ATeamArenaCharacter>(Actor);
+        UWorld* W=P?P->GetWorld():nullptr;
+        auto* D=W?W->GetNetDriver():nullptr;
+        auto* State=W?Worlds.Find(W):nullptr;
+        if(!D || !State || D->ServerConnection || State->Bounds.Contains(P) || !Enabled())return;
+        auto* Cap=P->GetCapsuleComponent();
+        FBaseStamp Base;
+        Base.Capture(P);
+        if(!Cap || !Base.bValid || Base.bBased || P->GetActorLocation().ContainsNaN())return;
+        for(auto* Conn:D->ClientConnections)
+            if(Conn && Conn->ActorChannels.FindRef(P))return;
+        FBirth& S=State->Fresh.FindOrAdd(P);
+        S.At=FPlatformTime::Seconds(); S.Driver=D; S.Capsule=Cap;
+        S.Origin=P->GetActorLocation(); S.Radius=Cap->GetScaledCapsuleRadius();
+        S.Creation=P->CreationTime;
+    }
 
     static FVector Packed(const FVector& A)
     {
@@ -53,6 +75,7 @@ namespace NCB6
         UWorld* World=Weak.Get();
         FWorldData* Data=Worlds.Find(Weak);
         if(!Data || !World) return;
+        auto Fresh=MoveTemp(Data->Fresh);
         UNetDriver* Driver=World->GetNetDriver();
         if(!Driver || NCFrameShot::OrderPolicy.GetValueOnGameThread()!=5)
         {
@@ -80,7 +103,8 @@ namespace NCB6
             if(!K) {Data->Bounds.Remove(P); Data->Tracks.Remove(P); continue;}
             const bool bPose=P->SavedPositions.Num() && !P->SavedPositions.Last().bTeleported &&
                 !P->UTCharacterMovement->bJustTeleported && !P->UTCharacterMovement->bIsFloorSliding;
-            Data->Bounds.FindOrAdd(P).Record(P,Driver,Now,K,World->GetTimeSeconds(),bPose);
+            auto& Bounds=Data->Bounds.FindOrAdd(P);
+            Bounds.Record(P,Driver,Now,K,World->GetTimeSeconds(),bPose,Fresh.Find(P));
             if(!bReconstruct || MovementBaseUtility::UseRelativeLocation(P->GetMovementBase()) || !P->SavedPositions.Num())
             {
                 Data->Tracks.Remove(P); continue;
@@ -96,7 +120,6 @@ namespace NCB6
             if(Reset) H.Reset();
             H.Player=P->PlayerState;
             H.LastMove=Moves.Last().Time;
-            const bool Changed=!H.Num || H.Get(0).Key!=K;
             FSample& X=H.Push();
             X.Key=K; X.Time=Now; X.Loc=Loc; X.Vel=Packed(R.LinearVelocity);
             X.Radius=Cap->GetScaledCapsuleRadius(); X.Height=Cap->GetScaledCapsuleHalfHeight();
@@ -108,20 +131,29 @@ namespace NCB6
             X.bGround=bPose && X.Vel.Z==0.f && P->UTCharacterMovement->IsMovingOnGround() &&
                 P->UTCharacterMovement->CurrentFloor.IsWalkableFloor() &&
                 Base && Base->Mobility==EComponentMobility::Static && Base->IsFullNameStableForNetworking();
-            if(!Changed)continue;
-            for(UNetConnection* C:Driver->ClientConnections)
+            // Use the same channel proof in both the strict and off-lane paths.
+            X.Sent=Bounds.Get(0).Sent;
+            if(H.Num>=2 && X.Slide<X.Height && H.Get(1).Slide==H.Get(1).Height &&
+               H.Get(1).Key==K && X.Height==H.Get(1).Height && X.Radius==H.Get(1).Radius)
             {
-                if(!C || !C->Driver)continue;
-                UActorChannel* Ch=C->ActorChannels.FindRef(P);
-                if(Ch && Ch->Actor==P && Ch->LastUpdateTime==double(C->Driver->Time) &&
-                   Ch->ActorReplicator && !Ch->ActorReplicator->bLastUpdateEmpty)
-                    X.Sent.Add(C);
+                for(auto* Conn:Driver->ClientConnections)
+                {
+                    UActorChannel* Ch=Conn?Conn->ActorChannels.FindRef(P):nullptr;
+                    if(Conn && Conn->Driver==Driver && Ch && Ch->Actor==P &&
+                       Ch->ActorReplicator && Ch->LastUpdateTime!=double(Driver->Time))
+                        X.SkippedSlide.Add(Ch);
+                }
             }
         }
     }
     static void Forget(UWorld* W,bool,bool)
     {
-        if(auto* D=Worlds.Find(W)) { W->OnPostTickFlush().Remove(D->Flush); Worlds.Remove(W); }
+        if(auto* D=Worlds.Find(W))
+        {
+            W->RemoveOnActorSpawnedHandler(D->Spawn);
+            W->OnPostTickFlush().Remove(D->Flush);
+            Worlds.Remove(W);
+        }
 #if !UE_SERVER
         for(auto It=Receipts.CreateIterator();It;++It)
             if(!It.Key().IsValid() || It.Key()->GetWorld()==W) It.RemoveCurrent();
@@ -130,7 +162,9 @@ namespace NCB6
     static void Watch(UWorld* W)
     {
         if(!W || Worlds.Contains(W))return;
-        Worlds.FindOrAdd(W).Flush=W->OnPostTickFlush().AddStatic(&PostFlush,TWeakObjectPtr<UWorld>(W));
+        auto& State=Worlds.FindOrAdd(W);
+        State.Spawn=W->AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateStatic(&OnSpawn));
+        State.Flush=W->OnPostTickFlush().AddStatic(&PostFlush,TWeakObjectPtr<UWorld>(W));
     }
 
     // Two 24-bit fingerprints per optional message. Divide by a power of
@@ -177,6 +211,8 @@ namespace NCB6
         if(P->SavedPositions.Num())
             for(int32 J=P->SavedPositions.Num()-1;J>=0 && P->SavedPositions[J].Time>=H.LastMove;--J)
                 if(P->SavedPositions[J].bTeleported) return TEXT("teleport");
+        const TWeakObjectPtr<UActorChannel> Channel(C->ActorChannels.FindRef(P));
+        if(!Channel.IsValid())return TEXT("channel");
         const double Step=double(B.Cadence)*.0001;
         int32 Pick=-1,Mark=-1;
         double End=0.;
@@ -187,12 +223,18 @@ namespace NCB6
             const double Age=Now-A.Time;
             if(Age>.250)break;
             if(I && H.Get(I-1).Time-A.Time>.060)return TEXT("gap");
-            if(I+1>=H.Num || A.Key==H.Get(I+1).Key) continue;
+            if(I+1>=H.Num)continue;
+            if(A.Key==H.Get(I+1).Key && !A.Sent.Contains(Channel))continue;
             for(int32 M=0;M<B.Count;++M)
             {
                 const auto& K=B.Marks[M];
                 if(K.Key!=A.Key || K.Age>120)continue;
-                if(!A.Sent.Contains(C)) {Failure=TEXT("unsent");continue;}
+                if(!A.Sent.Contains(Channel))
+                {
+                    // An older, skipped gather cannot erase a later failed clock check.
+                    if(!FCString::Strcmp(Failure,TEXT("no_key")))Failure=TEXT("unsent");
+                    continue;
+                }
                 const double Receipt=double(K.Age)*.001;
                 const double Delta=Age-Receipt-Rtt;
                 // Server dispatch precedes replication, the client submits one
@@ -228,6 +270,26 @@ namespace NCB6
         Consumed|=1u<<Mark;
         const int32 Count=FMath::CeilToInt(float(.320/Step));
         if(Count>320 || End-Count*Step<H.Get(H.Num-1).Time)return TEXT("short");
+        // A late first write anchors the receipt to the actual game send.
+        // Do not start moving the simulated proxy at an earlier replay tick.
+        int32 BeforeSend=Pick;
+        if(B.Marks[Mark].Age<121 && Pick+1<H.Num && H.Get(Pick+1).Key==H.Get(Pick).Key)
+        {
+            const auto& Body=H.Get(Pick);
+            while(++BeforeSend<H.Num)
+            {
+                const auto& Older=H.Get(BeforeSend);
+                if(Body.Time-Older.Time>.060)return TEXT("unsent");
+                if(Older.Sent.Contains(Channel))
+                {
+                    if(Older.Key==Body.Key)return TEXT("ambiguous");
+                    break;
+                }
+                if(Older.Radius!=Body.Radius || Older.Height!=Body.Height ||
+                   Older.Slide!=Body.Slide || Older.bGround!=Body.bGround)return TEXT("stance");
+            }
+            if(BeforeSend>=H.Num)return TEXT("unsent");
+        }
         int32 Back=H.Num-1;
         FVector Model=FVector::ZeroVector,Position=FVector::ZeroVector;
         float Vertical=0.f;
@@ -238,7 +300,7 @@ namespace NCB6
         {
             const double T=End-Step*L;
             while(Back>Pick && H.Get(Back-1).Time<=T) --Back;
-            const auto& X=H.Get(Back);
+            const auto& X=H.Get(Back>Pick && Back<BeforeSend?BeforeSend:Back);
             if(X.Key!=Previous)
             {
                 Position=X.Loc;
@@ -278,9 +340,20 @@ namespace NCB6
         for(int32 J=Pick-1;J>=0 && H.Get(J).Key==Body.Key;--J)
         {
             const auto& Other=H.Get(J);
-            if(Other.Radius!=Body.Radius || Other.Height!=Body.Height || Other.Slide!=Body.Slide ||
-               (Other.bGround!=Body.bGround && !Body.Vel.IsZero()))
-                return TEXT("stance");
+            if(Other.Radius!=Body.Radius || Other.Height!=Body.Height ||
+               (Other.bGround!=Body.bGround && !Body.Vel.IsZero()))return TEXT("stance");
+            if(Other.Slide!=Body.Slide)
+            {
+                // The channel skipped this post-click slide entry. Require the
+                // server to still see a slide at the next distinct movement
+                // write. A movement key alone cannot prove posture delivery.
+                if(J<=0 || B.Marks[Mark].Age>=121 || Other.Time<=End+.0005 ||
+                   Body.Slide!=Body.Height || Other.Slide>=Other.Height ||
+                   !Other.SkippedSlide.Contains(Channel) || H.Get(J-1).Key==Body.Key ||
+                   H.Get(J-1).Slide!=Other.Slide || H.Get(J-1).Slide>=H.Get(J-1).Height ||
+                   !FMath::IsFinite(H.Get(J-1).Height) || !H.Get(J-1).Sent.Contains(Channel))
+                    return TEXT("stance");
+            }
         }
         if(B.Marks[Mark].Age<121)Out.SampleMs=float((Now-End)*1000.);
         Out.bSlide=Body.Slide!=Body.Height;
@@ -305,11 +378,74 @@ namespace NCB6
         Out.Radius=FMath::Min(Body.Slide,Body.Radius);
         return nullptr;
     }
+    // Diagnostics only. Test whether removing the timing of a verified
+    // rear body would resolve the spread. Only the scratch scene is updated.
+    // All shapes remain present. This never authorizes a hit.
+    static bool DepthSpread(NCFrameShot::FScope& S,AUTCharacter* Claim,const FWorldData& Data,
+        UNetConnection* C,double Now,float RTT,const FLane& Lane,const FVector& To,
+        const uint32* Marks,float Limit)
+    {
+        auto& Scene=S.Six;
+        const auto& B=S.Decision->Offer.Batch;
+        FLane Along=Lane;
+        Along.NX=Lane.NY; Along.NY=-Lane.NX;
+        FRange Front;
+        float Unused=0.f;
+        int32 Chosen=INDEX_NONE;
+        const auto* Hist=Data.Bounds.Find(Claim);
+        if(!Hist || !BoundsRange(*Hist,Along,Claim,S.Weapon,Now,Unused,BIG_NUMBER,&Front) ||
+           Front.Lower<=FMath::Max(0.,FMath::Max(Along.Project(S.Decision->Eye),
+                                               Along.Project(S.Decision->ServerEye))))return false;
+        for(int32 I=0;I<Scene.Shapes.Num();++I)
+            if(Scene.Shapes[I].Pawn.Get()==Claim)Chosen=I;
+        if(Chosen==INDEX_NONE || !Marks[Chosen])return false;
+        const auto& Target=Scene.Shapes[Chosen];
+        const FVector Axis(0.f,0.f,FMath::Max(0.f,Target.Height-Target.Radius));
+        FVector A=FMath::ClosestPointOnSegment(Target.Center,Lane.Start,To),D=Target.Center;
+        if(Axis.Z>0.f)
+            FMath::SegmentDistToSegmentSafe(Lane.Start,To,Target.Center-Axis,Target.Center+Axis,A,D);
+        if(A.ContainsNaN() || D.ContainsNaN() || FVector::DistSquared(A,D)>=FMath::Square(Target.Radius) ||
+           Along.Project(A)>Front.Upper || Along.Project(A)<Front.Lower)return false;
+        auto Valid=[&](AUTCharacter* P,const FBounds& H,int32 I)
+        {
+            auto* Ch=C->ActorChannels.FindRef(P);
+            if(!Ch || Ch->Actor!=P)return false;
+            const int32 M=VerifyOffLaneMark(H,B,Ch,Now,RTT);
+            return M!=INDEX_NONE && Marks[I]==(1u<<M);
+        };
+        if(!Valid(Claim,*Hist,Chosen))return false;
+        float Min=Target.SampleMs,Max=Min,Clear=BIG_NUMBER;
+        int32 Ignored=0;
+        for(int32 I=0;I<Scene.Shapes.Num();++I)
+        {
+            if(!Marks[I] || I==Chosen)continue;
+            const auto& Other=Scene.Shapes[I];
+            AUTCharacter* P=Other.Pawn.Get();
+            if(!P)return false;
+            const auto* H=Data.Bounds.Find(P);
+            FRange Rear;
+            if(H && BoundsRange(*H,Along,P,S.Weapon,Now,Unused,BIG_NUMBER,&Rear) &&
+               Rear.Lower>Front.Upper && Along.Project(Other.Center)-Other.Radius>Front.Upper &&
+               Valid(P,*H,I))
+            {
+                ++Ignored;
+                Clear=FMath::Min(Clear,float(Rear.Lower-Front.Upper));
+                continue;
+            }
+            Min=FMath::Min(Min,Other.SampleMs);
+            Max=FMath::Max(Max,Other.SampleMs);
+        }
+        if(!Ignored || Max-Min>Limit)return false;
+        Scene.MinClearance=FMath::Min(Scene.MinClearance,Clear);
+        Scene.SpreadIgnored+=Ignored;
+        Scene.SpanMs=Max-Min;
+        return true;
+    }
     // The second pass is only reachable after a strict B6 rejection. No new
     // sample time or second roll of a completed collision test is permitted.
     static const TCHAR* RetryScene(NCFrameShot::FScope& S,AUTCharacter* Shooter,AUTCharacter* Claim,
         bool Team,AUTGameState* GS,float RTT,double Now,const FWorldData& Data,UNetConnection* C,
-        const FVector& From,const FVector& To,float TraceRadius)
+        const FVector& From,const FVector& To,float TraceRadius,bool bDepthProbe=false)
     {
         const auto& B=S.Decision->Offer.Batch;
         auto& Scene=S.Six;
@@ -323,6 +459,7 @@ namespace NCB6
         }
         // A key is a short fingerprint. Never use a spatial exception
         // to disambiguate a key shared by two different recent lifetimes.
+        uint32 Timed[MaxBodies]={};
         const FBounds* Owner[MaxBodies]={};
         for(const auto& Pair:Data.Bounds)
         {
@@ -387,7 +524,16 @@ namespace NCB6
                     Earliest=FMath::Min(Earliest,Shape.SampleMs);
                     Latest=FMath::Max(Latest,Shape.SampleMs);
                     Scene.SpanMs=Latest-Earliest;
-                    if(Scene.SpanMs>FMath::Max(7.f,float(B.Cadence)*.1f*.75f))return TEXT("spread");
+                    // The live retry always stops at the first excessive spread.
+                    if(!bDepthProbe)
+                    {
+                        if(Scene.SpanMs>FMath::Max(7.f,float(B.Cadence)*.1f*.75f))return TEXT("spread");
+                    }
+                    else
+                    {
+                        if(Scene.Shapes.Num()>=MaxBodies)return TEXT("roster");
+                        Timed[Scene.Shapes.Num()]=Added;
+                    }
                 }
             }
             Scene.Shapes.Add(Shape);
@@ -395,6 +541,13 @@ namespace NCB6
         }
         if(!Seen || Scene.Shapes.Num()+Scene.Excluded.Num()!=B.Count ||
            Used!=((1u<<B.Count)-1u))return TEXT("roster");
+        if(bDepthProbe)
+        {
+            const float Limit=FMath::Max(7.f,float(B.Cadence)*.1f*.75f);
+            if(Scene.SpanMs<=Limit)return TEXT("no_excess");
+            return DepthSpread(S,Claim,Data,C,Now,RTT,L,To,Timed,Limit)
+                ? TEXT("rear_only") : TEXT("spread");
+        }
         Scene.bUse=true;
         return TEXT("applied");
     }
@@ -435,6 +588,17 @@ namespace NCB6
             Scene.Shapes.Reset();
             Scene.SpanMs=0.f;
             Scene.Retry=RetryScene(S,Shooter,Claim,Team,GS,RTT,Now,*Data,C,From,To,TraceRadius);
+            if(!Scene.bUse && NCFrameShot::Debug() && !FCString::Strcmp(Scene.Retry,TEXT("spread")))
+            {
+                // Run the complete roster in isolation at the same timestamp.
+                // Never transfer a shape, timing value or result to the live shot.
+                NCFrameShot::FScope Probe;
+                Probe.Decision=S.Decision;
+                Probe.Weapon=S.Weapon;
+                const TCHAR* Result=RetryScene(Probe,Shooter,Claim,Team,GS,RTT,Now,*Data,C,From,To,TraceRadius,true);
+                UE_LOG(LogUTWeaponFix,Log,TEXT("[NCB7] DEPTH event=%d wouldPass=%d reason=%s rejectedMs=%.3f probeMs=%.3f"),
+                    S.Event,int(!FCString::Strcmp(Result,TEXT("rear_only"))),Result,Scene.SpanMs,Probe.Six.SpanMs);
+            }
             return Scene.bUse?Scene.Retry:Why;
         };
         uint32 Used=0;
@@ -477,7 +641,11 @@ void NCB6Start()
 void NCB6Stop()
 {
     if(NCB6::Cleanup.IsValid()) { FWorldDelegates::OnWorldCleanup.Remove(NCB6::Cleanup); NCB6::Cleanup.Reset(); }
-    for(auto& Pair:NCB6::Worlds) if(UWorld* W=Pair.Key.Get()) W->OnPostTickFlush().Remove(Pair.Value.Flush);
+    for(auto& Pair:NCB6::Worlds) if(UWorld* W=Pair.Key.Get())
+    {
+        W->RemoveOnActorSpawnedHandler(Pair.Value.Spawn);
+        W->OnPostTickFlush().Remove(Pair.Value.Flush);
+    }
     NCB6::Worlds.Empty();
 #if !UE_SERVER
     NCB6::Receipts.Empty();
