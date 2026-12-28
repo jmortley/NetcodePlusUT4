@@ -101,16 +101,16 @@ struct FElimPlusOvertimeScan
 		const FVector Screen = Canvas->Project(Marker.Position + FVector(0.f, 0.f, 300.f));
 		if (Screen.Z <= 0.f || Screen.X < 0.f || Screen.X > Canvas->ClipX
 			|| Screen.Y < 0.f || Screen.Y > Canvas->ClipY) return;
-		const float Scale = FMath::Max(.5f, Canvas->ClipY / 1080.f);
+		// Match the screen-space footprint of the Absolute marker, including its rim.
+		const float Scale = Canvas->ClipY / 1080.f;
 		const float Flash = FMath::Max(0.f, 1.f - Age * 3.f);
 		const FVector2D Center(Screen.X, Screen.Y);
-		const float Size = Scale * (1.f + .25f * Flash);
 		const FLinearColor Team = Marker.Team == 0
 			? FLinearColor(1.f, .055f, .025f) : FLinearColor(.035f, .33f, 1.f);
 		FLinearColor Ink = FMath::Lerp(Team, FLinearColor::White, Flash * .35f);
 		Ink.A = Alpha;
-		Chevron(Center, 40.f * Size, 24.f * Size, 11.f * Size, FLinearColor(0.f, 0.f, 0.f, Alpha * .85f));
-		Chevron(Center, 34.f * Size, 19.f * Size, 7.f * Size, Ink);
+		Chevron(Center, 24.f * Scale, 9.5f * Scale, 5.5f * Scale, FLinearColor(0.f, 0.f, 0.f, Alpha * .85f));
+		Chevron(Center, 22.f * Scale, 7.5f * Scale, 4.f * Scale, Ink);
 	}
 
 	int32 Update(AUTGameState* GS, int32 Seconds, AActor* Own, UCanvas* Canvas, bool bDebug)
@@ -164,7 +164,7 @@ struct FElimPlusOvertimeScan
 		const int32 Sweep = FMath::FloorToInt(Elapsed / 7.f);
 		const float SweepAge = Elapsed - 7.f * Sweep;
 		const float Follow = 1.25f;
-		const float Fade = 2.f;
+		const float Fade = 1.85f;
 		int32 Active = 0;
 		Triangles.Reset();
 		for (FMarker& Marker : Players)
@@ -185,7 +185,12 @@ struct FElimPlusOvertimeScan
 			if (Age >= Follow + Fade) continue;
 			if (Age < Follow) Marker.Position = Position;
 			++Active;
-			if (Canvas) DrawArrow(Canvas, Marker, Age, 1.f - FMath::Max(0.f, Age - Follow) / Fade);
+			if (Canvas)
+			{
+				// Keep the detached marker bright early, then lose the last tint quickly.
+				const float T = FMath::Max(0.f, Age - Follow) / Fade;
+				DrawArrow(Canvas, Marker, Age, FMath::SmoothStep(0.f, 1.f, 1.f - T * T));
+			}
 		}
 		if (Triangles.Num())
 		{
