@@ -713,13 +713,11 @@ bool AUTPlusSniper::CanHeadShot()
 
 int32 AUTPlusSniper::GetPredictedHitsoundDamage(uint8 FireModeNum, bool bHeadshotClaimed)
 {
-	// Deliberately ignores helmets: a blocked headshot still HIT the head, and
-	// over-predicting there is wanted (UT3 played a loud ding for exactly that).
-	// The authoritative BlockedHeadshotDamage sound corrects through the dedup
-	// window as a different tier.
+	// Only the server knows whether this head claim earns the bonus, hits a
+	// helmet, or resolves as a body hit. Let that single cue carry the result.
 	if (bHeadshotClaimed && CanHeadShot())
 	{
-		return HeadshotDamage;
+		return INDEX_NONE;
 	}
 	return Super::GetPredictedHitsoundDamage(FireModeNum, bHeadshotClaimed);
 }

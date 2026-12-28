@@ -1560,7 +1560,7 @@ TSharedRef<SWidget> SUTNCPlusMenu::BuildHitsoundsTab()
 		.Padding(0, 0, 0, 10)
 		[
 			SNew(STextBlock)
-			.Text(FText::FromString(TEXT("Unchecked waits for server-confirmed damage. This adds network latency but avoids local predictions for shots the server rejects.")))
+			.Text(FText::FromString(TEXT("Sniper and Lightning Gun headshots wait for server confirmation. Uncheck to wait for confirmation on all hits.")))
 			.Font(RegularFont(10))
 			.ColorAndOpacity(FLinearColor(0.6f, 0.6f, 0.6f, 1.f))
 			.AutoWrapText(true)

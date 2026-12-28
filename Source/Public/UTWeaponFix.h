@@ -1046,13 +1046,9 @@ protected:
     /** Find and cache the ClientHitsounds mutator from the game state mutator chain */
     AClientHitsounds* FindClientHitsoundsMutator();
 
-    /** Damage the hitsound prediction should assume for a hit in this fire mode.
-     *  bHeadshotClaimed is true when the shot is sending a head claim
-     *  (ClientHeadOffset non-zero). Base weapons ignore the claim and return the
-     *  fire mode's InstantHitInfo damage; headshot-capable weapons override and
-     *  return their headshot damage so the predicted cue matches what the server
-     *  will report if the claim validates. Estimation only — never used for
-     *  actual damage. */
+    /** Audio only. Return the estimated damage for an immediate cue, or
+     *  INDEX_NONE to wait for the server sound. A zero estimate still allows
+     *  the optional friendly cue. This does not affect damage or hit claims. */
     virtual int32 GetPredictedHitsoundDamage(uint8 FireModeNum, bool bHeadshotClaimed);
 
     /** Cached pointer to the ClientHitsounds mutator */

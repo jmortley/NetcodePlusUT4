@@ -3767,23 +3767,17 @@ void AUTWeaponFix::FireShot()
 			{
 				AUTGameState* HitsoundGS = GetWorld()->GetGameState<AUTGameState>();
 				const bool bFriendlyTarget = HitsoundGS && HitsoundGS->OnSameTeam(UTOwner, ClientHitChar);
-				// A shot that is sending a head claim predicts the headshot
-				// damage (AUTPlusSniper override), not the base damage — a
-				// sniper headshot must not sound like a bodyshot. If the server
-				// rejects or demotes the claim, the authoritative sound plays
-				// through the dedup window as the correction (different tier).
-				int32 EstDamage = GetPredictedHitsoundDamage(CurrentFireMode, !ClientHeadOffset.IsZero());
-				// Mirror the server broadcast's amp scaling (GetScaledDamage):
-				// it reports DamageScaling * damage, and an uncompensated
-				// prediction would register as a different tier on every amped
-				// bullet and re-play through the correction path.
-				if (UTOwner != nullptr)
+				const int32 Estimate = GetPredictedHitsoundDamage(CurrentFireMode, !ClientHeadOffset.IsZero());
+				// Check before amp scaling and the friendly zero-damage cue. A
+				// deferred prediction must never arm the duplicate-sound timer.
+				if (Estimate != INDEX_NONE)
 				{
-					EstDamage = FMath::TruncToInt(UTOwner->DamageScaling * (float)EstDamage);
-				}
-				if (bFriendlyTarget || EstDamage > 0)
-				{
-					HitsoundsMut->PlayClientPredictedHitsound(EstDamage, bFriendlyTarget);
+					const int32 EstDamage = UTOwner
+						? FMath::TruncToInt(UTOwner->DamageScaling * (float)Estimate) : Estimate;
+					if (bFriendlyTarget || EstDamage > 0)
+					{
+						HitsoundsMut->PlayClientPredictedHitsound(EstDamage, bFriendlyTarget);
+					}
 				}
 			}
 		}
