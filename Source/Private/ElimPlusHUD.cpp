@@ -12,6 +12,7 @@
 #include "ElimPlusScoreboard.h"
 #include "ElimPlusStatsReplicator.h"
 #include "NCClutchOverlay.h"
+#include "NCPlusRoundSpectate.h"
 #include "NCPlusBetaTopBar.h"
 #include "NCPlusHUDLayout.h"
 #include "NCPlusForceModels.h"   // DrawHeadDebug (ncp.DebugHeads) — warmup-only head-hitbox calibration
@@ -236,6 +237,13 @@ void AElimPlusHUD::AddSpectatorWidgets()
 				|| NCPlusBetaTopBar::IsActiveForHUD(this);
 		}
 	}
+}
+
+void AElimPlusHUD::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	// Catch direct style changes that bypass BehindViewChange before the camera updates.
+	NCPlusRoundSpectate::RestoreFirstPerson(UTPlayerOwner);
 }
 
 EInputMode::Type AElimPlusHUD::GetInputMode_Implementation() const

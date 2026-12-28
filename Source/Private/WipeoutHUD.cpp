@@ -11,6 +11,7 @@
 #include "NCPlusBetaTopBar.h"
 #include "NCPlusHUDLayout.h"
 #include "NCClutchOverlay.h"
+#include "NCPlusRoundSpectate.h"
 #include "NCPlusForceModels.h"   // DrawHeadDebug (ncp.DebugHeads)
 #include "UTHUDWidget_Spectator.h"
 #include "NCPlusSpectatorSlideOut.h"
@@ -224,6 +225,13 @@ bool AWipeoutHUD::ShouldDrawMinimap()
 		return false;
 	}
 	return Super::ShouldDrawMinimap();
+}
+
+void AWipeoutHUD::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	// Catch direct style changes that bypass BehindViewChange before the camera updates.
+	NCPlusRoundSpectate::RestoreFirstPerson(UTPlayerOwner);
 }
 
 EInputMode::Type AWipeoutHUD::GetInputMode_Implementation() const

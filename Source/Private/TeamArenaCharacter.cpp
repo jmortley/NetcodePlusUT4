@@ -1,6 +1,7 @@
 // TeamArenaCharacter.cpp
 #include "TeamArenaCharacter.h"
 #include "NCFireAnchor.h"
+#include "NCPlusRoundSpectate.h"
 #include "NCShotOriginDiagnostics.h"
 #include "UTCharacterMovement.h"
 #include "TeamArenaCharacterMovement.h"
@@ -3336,6 +3337,16 @@ void ATeamArenaCharacter::BecomeViewTarget(APlayerController* PC)
 
 void ATeamArenaCharacter::BehindViewChange(APlayerController* PC, bool bNowBehindView)
 {
+	if (bNowBehindView)
+	{
+		AUTPlayerController* Viewer = Cast<AUTPlayerController>(PC);
+		if (NCPlusRoundSpectate::RestoreFirstPerson(Viewer, this))
+		{
+			// Pass the corrected view to stock before it detaches the weapon.
+			bNowBehindView = Viewer->IsBehindView();
+		}
+	}
+
 	// BehindViewChange can also run without BecomeViewTarget when toggling the camera.
 	ReleaseRemoteAnimationURO(true);
 	Super::BehindViewChange(PC, bNowBehindView);

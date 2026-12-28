@@ -14,6 +14,7 @@ class NETCODEPLUS_API AWipeoutHUD : public AUTHUD
 	GENERATED_UCLASS_BODY()
 
 	virtual void BeginPlay() override;
+	virtual void Tick(float DeltaSeconds) override;
 	virtual void DrawHUD() override;
 	virtual void AddSpectatorWidgets() override;
 	virtual bool ShouldDrawMinimap() override;

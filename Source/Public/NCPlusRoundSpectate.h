@@ -13,11 +13,16 @@
 
 #include "CoreMinimal.h"
 
+class AUTCharacter;
 class AUTPlayerController;
 class AUTPlayerState;
 
 namespace NCPlusRoundSpectate
 {
+	/** Correct a local third-person request during live teammate follow.
+	 * Return true only when the camera style changed. */
+	bool RestoreFirstPerson(AUTPlayerController* Viewer, const AUTCharacter* ExpectedTarget = nullptr);
+
 	/**
 	 * True when this controller is a player who is pawn-less mid-round WITHOUT
 	 * having died this round — i.e. someone who joined or reconnected into a live

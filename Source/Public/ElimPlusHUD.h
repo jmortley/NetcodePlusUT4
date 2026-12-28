@@ -57,6 +57,7 @@ class NETCODEPLUS_API AElimPlusHUD : public AUTHUD
 	GENERATED_UCLASS_BODY()
 
 	virtual void BeginPlay() override;
+	virtual void Tick(float DeltaSeconds) override;
 	virtual void PostRender() override;
 	virtual void DrawHUD() override;
 	virtual bool ShouldDrawMinimap() override;

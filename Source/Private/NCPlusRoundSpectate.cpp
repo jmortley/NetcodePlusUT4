@@ -18,11 +18,9 @@
 // AutoManageActiveCameraTarget points the camera at that spectator pawn. Free
 // flight, immediately, without the player pressing anything.
 //
-// A player who DIES never hits this: AUTPlayerController::PawnPendingDestroy puts
-// them in NAME_Inactive, and ~2s later the mode's own ForceTeamSpectate moves them
-// to NAME_Spectating *with* an explicit view target on a living team-mate. The late
-// joiner inherits the state without the camera assignment.
-//
+// Eliminated players already have a separate teammate selection path.
+// The shared Blueprint controller keeps them Inactive while following.
+
 // WHY NAME_Inactive IS THE FIX, NOT A VIEW TARGET. Setting a view target alone is
 // not enough, for two independent reasons:
 //   1. The spectator pawn is spawned and moved entirely on the client and is
@@ -37,11 +35,8 @@
 // any other state. That refusal is server-side, so it holds against a modified
 // client too — which a view-target assignment never would.
 //
-// SCOPE. This deliberately does not touch players who died this round: they keep
-// today's exact behaviour. Note that they too sit in NAME_Spectating and can
-// therefore still ServerViewSelf onto the free camera — a real but separate hole,
-// pre-existing and shared with stock UT4, which changing here would also change
-// how every dead player spectates. Worth its own change with its own testing.
+// The server lock below only handles mid-round arrivals. RestoreFirstPerson
+// separately enforces the viewing angle for eliminated local players.
 
 #include "NCPlusRoundSpectate.h"
 
@@ -49,6 +44,59 @@
 #include "UTPlayerController.h"
 #include "UTPlayerState.h"
 #include "UTCharacter.h"
+#include "UTGameState.h"
+#include "ElimPlusGame.h"
+#include "WipeoutGame.h"
+#include "Camera/PlayerCameraManager.h"
+#include "Engine/DemoNetDriver.h"
+
+bool NCPlusRoundSpectate::RestoreFirstPerson(AUTPlayerController* Viewer, const AUTCharacter* ExpectedTarget)
+{
+	AUTPlayerState* PS = Viewer ? Viewer->UTPlayerState : nullptr;
+	if (!PS || !PS->bOutOfLives || PS->bOnlySpectator)
+	{
+		return false;
+	}
+
+	// A direct camera command can set the raw style without calling BehindView.
+	// Leave UT's temporary overrides for deaths, ragdolls and taunts alone.
+	APlayerCameraManager* Camera = Viewer->PlayerCameraManager;
+	static const FName DefaultStyle(TEXT("Default"));
+	static const FName FirstPersonStyle(TEXT("FirstPerson"));
+	if (!Camera || Camera->CameraStyle == DefaultStyle || Camera->CameraStyle == FirstPersonStyle
+		|| Viewer->GetPawn() || !Viewer->IsLocalPlayerController())
+	{
+		return false;
+	}
+
+	// EndViewTarget calls BehindViewChange(true) to detach the outgoing weapon.
+	// Only correct the current living teammate, never the pawn being left.
+	AUTCharacter* Target = Cast<AUTCharacter>(Viewer->GetViewTarget());
+	if (!Target || (ExpectedTarget && Target != ExpectedTarget) || Target->IsDead())
+	{
+		return false;
+	}
+
+	UWorld* World = Viewer->GetWorld();
+	AUTGameState* GS = World ? World->GetGameState<AUTGameState>() : nullptr;
+	if (!GS || GS->GetMatchState() != MatchState::InProgress || GS->IsLineUpActive()
+		|| (World->DemoNetDriver && World->DemoNetDriver->IsPlaying())
+		|| !GS->GameModeClass || !(GS->GameModeClass->IsChildOf(AElimPlusGame::StaticClass())
+			|| GS->GameModeClass->IsChildOf(AUWipeoutGame::StaticClass()))
+		|| !GS->OnSameTeam(Viewer, Target))
+	{
+		return false;
+	}
+
+	// BehindView(false) would re-enter the character callback and can save
+	// spectator settings. The shared controller is Inactive during follow.
+	if (Viewer->IsInState(NAME_Inactive))
+	{
+		Viewer->bPlayBehindView = false;
+	}
+	Viewer->SetCameraMode(DefaultStyle);
+	return true;
+}
 
 bool NCPlusRoundSpectate::ShouldLock(const AUTPlayerController* PC, const AUTPlayerState* PS)
 {
