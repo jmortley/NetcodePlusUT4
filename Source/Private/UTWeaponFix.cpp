@@ -26,6 +26,8 @@
 #include "UTWeaponStateZooming.h"
 #include "UTWeaponStateFiringSpinUp.h"
 #include "UTPlusShockRifle.h"
+#include "UTPlusFlakCannon.h"
+#include "UTWeap_Minigun_Plus.h"
 #include "UTPlusSniper.h"
 #include "UTPlusProj_ShockBall.h"
 #include "UTPlusProj_Rocket.h"
@@ -56,6 +58,8 @@
 DEFINE_LOG_CATEGORY_STATIC(LogUTWeaponFix, Log, All);
 #include "NCShotTelemetry.inl"
 static bool NCShouldCapture(AUTWeaponFix*, AUTCharacter*);
+static bool NCProjectileViewWeapon(AUTWeaponFix*);
+#include "NCProjectileArc.inl"
 #include "NCB6Types.inl"
 #include "NCFrameView.inl"
 #include "NCFrameShot.inl"
@@ -66,6 +70,20 @@ static bool NCShouldCapture(AUTWeaponFix* Weapon, AUTCharacter* Shooter)
     return NCFrameShot::Enabled() && IsDrawnViewRifle(Weapon,0) && NCFrameShot::PeerFor(Weapon,Shooter);
 }
 
+
+static TAutoConsoleVariable<int32> NCProjectileFrameAim(TEXT("ncp.ProjectileFrameAim"), 1,
+    TEXT("Use the previous submitted first-person view for ordinary NCP projectile launches."), ECVF_Default);
+static TAutoConsoleVariable<int32> NCFlakArc(TEXT("ncp.FlakShellArc"), 1,
+    TEXT("Use the Flak shell's ballistic path for the initial server catch-up check."), ECVF_Default);
+static TAutoConsoleVariable<int32> NCProjectileTrace(TEXT("ncp.ProjectileFrameDebug"), 0,
+    TEXT("Log projectile launch angles and Flak shell catch-up. Off by default."), ECVF_Default);
+
+static bool NCProjectileViewWeapon(AUTWeaponFix* W)
+{
+    return NCProjectileFrameAim.GetValueOnGameThread() == 1 &&
+        (W->IsA<AUTPlusWeap_RocketLauncher>() || W->IsA<AUTPlusFlakCannon>() ||
+         W->IsA<AUTWeap_Minigun_Plus>() || NCRegularShock(W));
+}
 
 static TAutoConsoleVariable<int32> CVarProjectileTickRate(
     TEXT("ut.ProjectileTickRate"),
@@ -1996,7 +2014,8 @@ void AUTWeaponFix::PostInitProperties()
 void AUTWeaponFix::BeginPlay()
 {
     Super::BeginPlay();
-    if (GetNetMode()==NM_Client && NCFrameShot::Enabled() && IsDrawnViewRifle(this,0))
+    if (GetNetMode()==NM_Client && ((NCFrameShot::Enabled() && IsDrawnViewRifle(this,0)) ||
+        NCProjectileViewWeapon(this)))
         NCFrameView::Start();
 
     ClearDeferredEquipFireContext();
@@ -3548,6 +3567,23 @@ void AUTWeaponFix::FireShot()
 			ClientRot.Normalize();
 		}
 
+        // Share one rotation between the fake, the ordinary 329 RPC and
+        // resends. Keep the swept muzzle origin and all server checks intact.
+        // Charged volleys use their own release protocol. Link uses stock fire.
+        const bool bLaunch = !bBufferedShockDispatch && UTOwner && bFPFireFromCenter &&
+            ProjClass.IsValidIndex(CurrentFireMode) && ProjClass[CurrentFireMode] &&
+            ((CurrentFireMode == 0 && IsA<AUTPlusWeap_RocketLauncher>()) ||
+             (CurrentFireMode < 2 && IsA<AUTPlusFlakCannon>()) ||
+             (CurrentFireMode == 1 && (IsA<AUTWeap_Minigun_Plus>() || NCRegularShock(this))));
+        const FRotator DispatchAim = ClientRot;
+        const bool bProjectileFrame = bLaunch && NCProjectileFrameAim.GetValueOnGameThread() == 1 &&
+            NCFrameView::ProjectileAim(this, UTOwner, ClientRot);
+        if (bLaunch && NCProjectileTrace.GetValueOnGameThread())
+            UE_LOG(LogUTWeaponFix,Log,TEXT("[NCProj] AIM weapon=%s mode=%d event=%d applied=%d dispatch=%.4f,%.4f selected=%.4f,%.4f reason=%s"),
+                *GetName(), CurrentFireMode, NextEventIndex, int(bProjectileFrame),
+                DispatchAim.Pitch, DispatchAim.Yaw, ClientRot.Pitch, ClientRot.Yaw,
+                bProjectileFrame ? TEXT("ok") : NCProjectileFrameAim.GetValueOnGameThread() ? NCFrameView::Reason() : TEXT("off"));
+
         NCFrameShot::FScope LocalFrame;
         TGuardValue<NCFrameShot::FScope*> FrameScope(NCFrameShot::Trace, &LocalFrame);
         NCFrameShot::FPacket Ordinary;
@@ -3608,7 +3644,7 @@ void AUTWeaponFix::FireShot()
 
 		// A buffered Shock shot was scoped by its payload callback before this
 		// pretrace. Normal shots retain their existing timing path.
-		if (bBufferedShockDispatch || LocalFrame.bView)
+		if (bBufferedShockDispatch || LocalFrame.bView || bProjectileFrame)
 		{
 			CachedTransactionalRotation = ClientRot;
 			ScopedTransactionalAimWeapons.Add(this);
@@ -7855,6 +7891,9 @@ AUTProjectile* AUTWeaponFix::SpawnNetPredictedProjectileInternal(
 	AUTGameState* GS = GetWorld()->GetGameState<AUTGameState>();
 
 	// ----------------------------------------
+	if (NCProjectileTrace.GetValueOnGameThread())
+		UE_LOG(LogUTWeaponFix,Log,TEXT("[NCProj] SPAWN weapon=%s mode=%d event=%d server=%d angle=%.4f,%.4f"),
+			*GetName(), CapturedFireMode, CapturedEventIndex, int(Role==ROLE_Authority), SpawnRotation.Pitch, SpawnRotation.Yaw);
 	// 1) Get Current Ping
 	// ----------------------------------------
 	float CurrentPing = 0.0f;
@@ -8224,6 +8263,18 @@ AUTProjectile* AUTWeaponFix::SpawnNetPredictedProjectileInternal(
 			FVector CatchupVelocity = SpawnRotation.Vector() * NewProjectile->ProjectileMovement->InitialSpeed;
 			FVector CatchupEnd = CatchupStart + (CatchupVelocity * CatchupTickDelta);
 
+			const bool bArc = bIsFlakShell && NCFlakArc.GetValueOnGameThread() == 1;
+			NCProjectileArc::FPath Arc;
+			if (bArc)
+			{
+				NewProjectile->ProjectileMovement->MaxSimulationTimeStep = 1.f / 240.f;
+				Arc.Preview(NewProjectile->ProjectileMovement, NewProjectile->GetActorLocation(),
+					CatchupTickDelta * NewProjectile->CustomTimeDilation);
+			}
+			if (bIsFlakShell && NCProjectileTrace.GetValueOnGameThread())
+				UE_LOG(LogUTWeaponFix,Log,TEXT("[NCProj] ARC enabled=%d dt=%.6f steps=%d dz=%.4f"),
+					int(bArc), CatchupTickDelta, Arc.Points.Num()-1, bArc ? Arc.Points.Last().Z-CatchupEnd.Z : 0.f);
+
 			// Get projectile's effective hit detection radius
 			// Priority: CollisionComp > PawnOverlapSphere > fallback
 			float ProjHitRadius = 0.f;
@@ -8247,6 +8298,7 @@ AUTProjectile* AUTWeaponFix::SpawnNetPredictedProjectileInternal(
 			FVector MinVec = CatchupStart.ComponentMin(CatchupEnd);
 			FVector MaxVec = CatchupStart.ComponentMax(CatchupEnd);
 			FBox PathBounds(MinVec, MaxVec);
+			for (const FVector& Point : Arc.Points) PathBounds += Point;
 			PathBounds = PathBounds.ExpandBy(350.0f);
 
 			// CatchupTickDelta is already capped by ProjectilePredictionCapMs (120ms -> 60ms half-RTT).
@@ -8266,6 +8318,7 @@ AUTProjectile* AUTWeaponFix::SpawnNetPredictedProjectileInternal(
 
 			for (int32 SampleIdx = 0; SampleIdx < NumRewindSamples && !bHitRegistered; ++SampleIdx)
 			{
+				NCProjectileArc::FContact Contact;
 				float SampleRewindTime = FMath::Max(0.0f, RewindTime + RewindOffsets[SampleIdx]);
 				// Skip duplicate zero-offset samples
 				if (SampleIdx > 0 && SampleRewindTime <= 0.0f) continue;
@@ -8297,6 +8350,12 @@ AUTProjectile* AUTWeaponFix::SpawnNetPredictedProjectileInternal(
 						FVector CapsuleTop = RewoundLoc + FVector(0, 0, CapHeight - CapRadius);
 						FVector CapsuleBot = RewoundLoc - FVector(0, 0, CapHeight - CapRadius);
 
+						if (bArc)
+						{
+							Arc.Consider(Target, CapsuleBot, CapsuleTop, CapRadius + ProjHitRadius, Contact);
+							continue;
+						}
+
 						// 3. MATH: Find closest points between projectile path and capsule centerline
 						FVector PointOnPath, PointOnCapsule;
 						FMath::SegmentDistToSegmentSafe(
@@ -8326,6 +8385,28 @@ AUTProjectile* AUTWeaponFix::SpawnNetPredictedProjectileInternal(
 						}
 					}
 				}
+				if (Contact.Target)
+				{
+					if (!Arc.Clear(NewProjectile, UTOwner, Contact)) break;
+					// Direct damage reads the current velocity. Keep ProcessHit in
+					// charge of ignoring contacts and applying damage exactly once.
+					auto* Motion = NewProjectile->ProjectileMovement;
+					const FVector BeforeHit = Motion->Velocity;
+					Motion->Velocity = Contact.Velocity;
+					Motion->UpdateComponentVelocity();
+					NewProjectile->ProcessHit(Contact.Target, Contact.Target->GetCapsuleComponent(), Contact.Center, Contact.Normal);
+					bHitRegistered = NewProjectile->IsPendingKillPending() || NewProjectile->bExploded;
+					if (!bHitRegistered)
+					{
+						Motion->Velocity = BeforeHit;
+						Motion->UpdateComponentVelocity();
+						break; // Ignored contact. Let normal movement run from the muzzle.
+					}
+					// UT replicates the actor location for the tear-off explosion.
+					// Move only an inert shell so this cannot trigger another hit.
+					if (!NewProjectile->IsPendingKillPending() && !NewProjectile->GetActorEnableCollision())
+						NewProjectile->SetActorLocation(Contact.Center, false, nullptr, ETeleportType::TeleportPhysics);
+				}
 			}
 
 			// Only fast-forward if we didn't hit a rewound target
@@ -8350,8 +8431,10 @@ AUTProjectile* AUTWeaponFix::SpawnNetPredictedProjectileInternal(
 				// been fast-forwarded, check if its new position overlaps a rewound capsule.
 				// Uses exact capsule dimensions (no expansion) — just checks at a new point.
 				// =========================================================================
+				// The shell preview already includes the endpoint. Do not retry
+				// a blocked arc at the new position after the real movement sweep.
 				FVector PostTickLoc = NewProjectile->GetActorLocation();
-				for (FConstPawnIterator It = GetWorld()->GetPawnIterator(); It; ++It)
+				for (FConstPawnIterator It = GetWorld()->GetPawnIterator(); !bArc && It; ++It)
 				{
 					AUTCharacter* Target = Cast<AUTCharacter>(*It);
 					if (Target && Target != UTOwner && !Target->IsDead())

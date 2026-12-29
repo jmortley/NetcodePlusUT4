@@ -21,6 +21,7 @@ namespace NCFrameView
 {
 #if UE_SERVER
     static inline void Start() {}
+    static inline bool ProjectileAim(AUTWeaponFix*, AUTCharacter*, FRotator&) { return false; }
     static int32 Count() { return 0; }
     static bool Head(AUTCharacter*, FVector&, FVector&) { return false; }
     static inline bool Ready(AUTWeaponFix*, AUTCharacter*, FRotator&, FVector&) { return false; }
@@ -67,6 +68,7 @@ namespace NCFrameView
         const TCHAR* Invalid = TEXT("NoView");
         const TCHAR* LastReason = TEXT("NoView");
         bool bReady = false;
+        bool bHaveAim = false;
 
         const FBody* Find(const AUTCharacter* Pawn) const
         {
@@ -148,7 +150,9 @@ namespace NCFrameView
         AUTPlayerController* PC = Cast<AUTPlayerController>(World->GetFirstPlayerController());
         AUTCharacter* Shooter = PC ? Cast<AUTCharacter>(PC->GetPawn()) : nullptr;
         AUTWeaponFix* Weapon = Shooter ? Cast<AUTWeaponFix>(Shooter->GetWeapon()) : nullptr;
-        if (!Weapon || !NCShouldCapture(Weapon,Shooter)) return TEXT("Inactive");
+        if (!Weapon) return TEXT("Inactive");
+        const bool bBodies = NCShouldCapture(Weapon,Shooter);
+        if (!bBodies && !NCProjectileViewWeapon(Weapon)) return TEXT("Inactive");
         const bool bHead = Weapon->IsA<AUTPlusSniper>();
         if (!LocalView(PC, Shooter, Weapon) || View.ViewActor != Shooter ||
             !PC->GetLocalPlayer() || PC->GetLocalPlayer()->ViewportClient != Viewport) return TEXT("ViewOwner");
@@ -178,6 +182,10 @@ namespace NCFrameView
         S.Position = Shooter->GetActorLocation();
         S.bCrouched = Shooter->bIsCrouched;
         S.bSliding = Shooter->UTCharacterMovement->bIsFloorSliding;
+        // Projectile launches need only a valid first-person view. A remote
+        // player's mesh, visibility or stance must not affect launch direction.
+        S.bHaveAim = true;
+        if (!bBodies) return TEXT("AimOnly");
         AUTGameState* GS = World->GetGameState<AUTGameState>();
         for (FConstPawnIterator It = World->GetPawnIterator(); It; ++It)
         {
@@ -209,6 +217,7 @@ namespace NCFrameView
             if (!Viewport || !Viewport->Viewport || Family.RenderTarget != Viewport->Viewport) return;
             FSnapshot& S = Snapshot();
             S.bReady = false;
+            S.bHaveAim = false;
             S.Bodies.Reset();
             S.Frame = GFrameCounter;
             S.Invalid = Family.Views.Num() == 1 && Family.Views[0] && !Viewport->bDisableWorldRendering
@@ -245,11 +254,8 @@ namespace NCFrameView
         Registration.Exit = FCoreDelegates::OnPreExit.AddRaw(&Registration, &FRegistration::Stop);
     }
 
-    static bool Ready(AUTWeaponFix* Weapon, AUTCharacter* Shooter, FRotator& OutAim, FVector& OutEye)
+    static bool FreshView(FSnapshot& S, AUTWeaponFix* Weapon, AUTCharacter* Shooter)
     {
-        FSnapshot& S = Snapshot();
-        S.bReady = false;
-        if (S.Invalid) return S.Reject(S.Invalid);
         if (S.Frame + 1u != GFrameCounter) return S.Reject(TEXT("ViewFrame"));
         UWorld* World = S.World.Get();
         AUTPlayerController* PC = S.Controller.Get();
@@ -271,6 +277,25 @@ namespace NCFrameView
             S.bSliding != !!Shooter->UTCharacterMovement->bIsFloorSliding)
             return S.Reject(TEXT("ViewDiscontinuity"));
 
+        return true;
+    }
+
+    static bool ProjectileAim(AUTWeaponFix* Weapon, AUTCharacter* Shooter, FRotator& OutAim)
+    {
+        FSnapshot& S = Snapshot();
+        if (!S.bHaveAim) return S.Reject(S.Invalid ? S.Invalid : TEXT("NoView"));
+        if (!FreshView(S, Weapon, Shooter)) return false;
+        OutAim = S.Aim;
+        return true;
+    }
+
+    static bool Ready(AUTWeaponFix* Weapon, AUTCharacter* Shooter, FRotator& OutAim, FVector& OutEye)
+    {
+        FSnapshot& S = Snapshot();
+        S.bReady = false;
+        if (S.Invalid) return S.Reject(S.Invalid);
+        if (!FreshView(S, Weapon, Shooter)) return false;
+        UWorld* World = S.World.Get();
         int32 Count = 0;
         AUTGameState* GS = World->GetGameState<AUTGameState>();
         for (FConstPawnIterator It = World->GetPawnIterator(); It; ++It)
