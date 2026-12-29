@@ -5,6 +5,7 @@
 #include "TeamArenaCharacter.h"
 #include "UTGameState.h"
 #include "UTCharacter.h"
+#include "UTLift.h"
 #include "Engine/World.h"
 #include "Components/CapsuleComponent.h"   // GetScaledCapsuleSize in ComputeSlideVectorUT
 #include "Misc/App.h"                       // cached monotonic frame time
@@ -470,10 +471,54 @@ bool UTeamArenaCharacterMovement::CanDodge()
            !IsRootedByWeapon();
 }
 
+static TAutoConsoleVariable<int32> CVarNCLiftSmoothing(
+    TEXT("ncp.LiftSmoothing"), 1,
+    TEXT("Blend small vertical mesh corrections for remote lift riders on the client (0 = stock UT)."),
+    ECVF_Default);
+
+static bool NCIsRemoteLiftRider(ACharacter* Pawn)
+{
+    const auto& Rep = Pawn->GetReplicatedBasedMovement();
+    UPrimitiveComponent* Deck = Rep.MovementBase;
+    if (!IsValid(Deck) || Deck != Pawn->GetMovementBase() || !Deck->IsRegistered() ||
+        !Rep.HasRelativeLocation() || Rep.BoneName != NAME_None ||
+        Pawn->GetBasedMovement().BoneName != NAME_None || !Pawn->GetRootComponent() ||
+        Pawn->GetRootComponent()->GetAttachParent())
+        return false;
+    const auto* Lift = Cast<AUTLift>(Deck->GetOwner());
+    if (!IsValid(Lift) || Lift->GetEncroachComponent() != Deck) return false;
+    const auto* Rider = Cast<AUTCharacter>(Pawn);
+    return Rider && !Rider->IsDead() && !Rider->IsRagdoll() && !Rider->bIsCrouched;
+}
+
 void UTeamArenaCharacterMovement::SmoothClientPosition(float DeltaSeconds)
 {
-    // TODO: Hard clamp for extreme corrections (IG+ style) — disabled for now,
-    // needs more testing with water volumes and movement mode transitions.
+    // UT normally clears the entire Z correction on grounded proxies after
+    // interpolation. Doing that when the replicated base resolves adds the full
+    // catch-up distance to the deck's motion in a single presentation frame.
+    if (HasValidData() && CharacterOwner->Role == ROLE_SimulatedProxy &&
+        NetworkSmoothingMode == ENetworkSmoothingMode::Exponential &&
+        IsMovingOnGround() && !bIsFloorSliding && !bJustTeleported &&
+        CharacterOwner->GetReplicatedBasedMovement().MovementBase &&
+        GetNetMode() == NM_Client && CVarNCLiftSmoothing.GetValueOnGameThread() != 0 &&
+        NCIsRemoteLiftRider(CharacterOwner))
+    {
+        auto* Data = GetPredictionData_Client_Character();
+        if (Data && !Data->MeshTranslationOffset.ContainsNaN() &&
+            Data->MeshTranslationOffset.SizeSquared() <= FMath::Square(64.f) &&
+            FMath::Abs(Data->MeshTranslationOffset.Z) > 0.01f)
+        {
+            // Keep the engine's XY and rotation interpolation. Bound the vertical
+            // remainder to 12 uu, then spend at most 25 ms retiring that remainder
+            // absent further corrections. Never extrapolate a moving base.
+            const float OldZ = FMath::Abs(Data->MeshTranslationOffset.Z);
+            SmoothClientPosition_Interpolate(DeltaSeconds);
+            const float Limit = FMath::Clamp(OldZ - 480.f * DeltaSeconds, 0.f, 12.f);
+            Data->MeshTranslationOffset.Z = FMath::Clamp(Data->MeshTranslationOffset.Z, -Limit, Limit);
+            SmoothClientPosition_UpdateVisuals();
+            return;
+        }
+    }
     Super::SmoothClientPosition(DeltaSeconds);
 }
 

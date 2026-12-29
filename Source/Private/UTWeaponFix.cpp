@@ -10,6 +10,7 @@
 #include "UTGameState.h"
 #include "UTPlayerController.h"
 #include "UTCharacter.h"
+#include "UTLift.h"
 #include "TeamArenaCharacter.h"
 #include "NCAimTrainerCharacter.h"
 #include "TeamArenaCharacterMovement.h"
@@ -951,6 +952,7 @@ static bool NCFrameLiftSample(AUTWeaponFix* W,AUTCharacter* P,float Age,FVector&
 
 extern bool NCGetHeadCorrectionBand(float&,float&,float&);
 #include "NCOrder.inl"
+#include "NCLiftContact.inl"
 
 FVector NCFrameHeadBody(AUTWeaponFix* W,AUTCharacter* P,float Age,float& Half)
 {
@@ -6411,7 +6413,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
     // sum. This avoids the closest-point/back-distance approximation, which is
     // late for rays angled along the capsule axis.
     auto RayCapsuleEntryDistance = [&](const FVector& CapsuleCenter,
-        float AxisHalfLength, float CombinedRadius, float& OutEntryDistance)
+        float AxisHalfLength, float CombinedRadius, float& OutEntryDistance, float Range)
     {
         OutEntryDistance = BIG_NUMBER;
         AxisHalfLength = FMath::Max(0.f, AxisHalfLength);
@@ -6430,14 +6432,14 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
             OutEntryDistance = 0.f;
             return true;
         }
-        if (PawnTraceLength <= KINDA_SMALL_NUMBER)
+        if (Range <= KINDA_SMALL_NUMBER)
         {
             return false;
         }
 
         auto ConsiderEntry = [&](float EntryDistance)
         {
-            if (EntryDistance >= 0.f && EntryDistance <= PawnTraceLength)
+            if (EntryDistance >= 0.f && EntryDistance <= Range)
             {
                 OutEntryDistance = FMath::Min(OutEntryDistance, EntryDistance);
             }
@@ -6599,7 +6601,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
             RenderAuthoritativeSlack;
         float EntryDistance = BIG_NUMBER;
         if (RayCapsuleEntryDistance(BlockerLocation, AxisHalfLength,
-            CombinedRadius, EntryDistance))
+            CombinedRadius, EntryDistance, PawnTraceLength))
         {
             if (EntryDistance < UnverifiableBlockEntryDistance)
             {
@@ -6813,7 +6815,7 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
                 const bool bHasCandidateEntry = (bVisualClaim || bSix || bRenderAuthoritativeTargeting || bBoundedHistoricalShot) &&
                     bHitTarget &&
                     RayCapsuleEntryDistance(TargetLocation, TargetAxisHalfLength,
-                        TargetSelectionRadius, CandidateEntryDistance);
+                        TargetSelectionRadius, CandidateEntryDistance, PawnTraceLength);
 
                 // Raw/claim-capable behavior retains its established closest-
                 // axis ordering. Render-authoritative mode uses true capsule
@@ -7360,6 +7362,8 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
             }
         }
     }
+    const bool bLiftCandidate=SixShot && !bSix && Observed->bClaim &&
+        (!BestTarget || BestTarget==ReceivedHitScanHitChar) && !bLastUnclaimedRenderDemoted;
     // Preserve weapon selection, then validate its final candidate and the
     // potential blockers at one time. A primary pick at a different time
     // cannot veto a crossing on its own. The fallback gets no client eye.
@@ -7377,12 +7381,27 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
             LastHitscanPaddedRadius = 0.f;
         }
     }
+    // A live deck can cut off a valid historical shot. Do not retry an
+    // intervening player, an ambiguous order or a rejected history.
+    bool bLiftContact=false;
+    if(!BestTarget && bLiftCandidate && (!bBlockedFrame ||
+       !FCString::Strcmp(Observed->Order.Reason,TEXT("solid")) ||
+       !FCString::Strcmp(Observed->Order.Reason,TEXT("solid_full")) ||
+       !FCString::Strcmp(Observed->Order.Reason,TEXT("miss"))) &&
+       NCFrameShot::TryLiftContact(*Observed,UTOwner,ReceivedHitScanHitChar,EndTrace,Hit,
+           RayCapsuleEntryDistance,BestPoint,BestCapsulePoint,BestCollisionRadius))
+    {
+        BestTarget=ReceivedHitScanHitChar;
+        LastHitscanPaddedRadius=BestCollisionRadius;
+        bBlockedFrame=bLastUnclaimedRenderDemoted=false;
+        bLiftContact=true;
+    }
     if (BestTarget)
     {
         // we found a player to hit, so update hit result
         // first find proper hit location on surface of capsule
         float ClosestDistSq = (BestPoint - BestCapsulePoint).SizeSquared();
-        float BackDist = FMath::Sqrt(FMath::Max(0.f, BestCollisionRadius * BestCollisionRadius - ClosestDistSq));
+        float BackDist = bLiftContact ? 0.f : FMath::Sqrt(FMath::Max(0.f, BestCollisionRadius * BestCollisionRadius - ClosestDistSq));
 
         Hit.Location = BestPoint + BackDist * (StartLocation - EndTrace).GetSafeNormal();
         Hit.Normal = (Hit.Location - BestCapsulePoint).GetSafeNormal();
@@ -7444,7 +7463,11 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
         const TCHAR* Route = TEXT("miss");
         if (BestTarget != nullptr)
         {
-            if (bAttribTimeSearchHit)
+            if (bLiftContact)
+            {
+                Route = TEXT("lift-rewind");
+            }
+            else if (bAttribTimeSearchHit)
             {
                 Route = TEXT("timesearch-rescue");
             }

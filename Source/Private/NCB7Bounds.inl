@@ -9,19 +9,46 @@ struct FBaseStamp
     TWeakObjectPtr<UPrimitiveComponent> Platform;
     FVector Origin=FVector::ZeroVector,Relative=FVector::ZeroVector,Rep=FVector::ZeroVector;
     FQuat Rotation=FQuat::Identity;
-    bool bValid=false,bBased=false;
+    bool bValid=false,bBased=false,bLiftDeck=false;
+    TWeakObjectPtr<USceneComponent> LiftRoot;
+    FVector RootPos=FVector::ZeroVector;
+    FQuat RootRot=FQuat::Identity;
+    FVector RootScale=FVector::ZeroVector,DeckScale=FVector::ZeroVector;
+    bool SameDeck(const FBaseStamp& Live) const
+    {
+        return bLiftDeck && Live.bLiftDeck && LiftRoot.IsValid() && LiftRoot==Live.LiftRoot &&
+            RootPos==Live.RootPos && RootRot.Equals(Live.RootRot,1.e-5f) &&
+            RootScale==Live.RootScale && DeckScale==Live.DeckScale &&
+            Platform==Live.Platform && Rotation.Equals(Live.Rotation,1.e-5f) &&
+            (Origin-Live.Origin).SizeSquared2D()<=.01f;
+    }
     void Capture(AUTCharacter* P)
     {
-        bBased=false; bValid=false;
+        bBased=false; bValid=false; bLiftDeck=false; LiftRoot.Reset();
         if(!P->GetRootComponent() || P->GetRootComponent()->GetAttachParent())return;
         const auto& A=P->GetBasedMovement();
         const auto& B=P->GetReplicatedBasedMovement();
         const bool AR=A.HasRelativeLocation(),BR=B.HasRelativeLocation();
         if(!AR && !BR){bValid=true;return;}
         UPrimitiveComponent* Base=AR?A.MovementBase:B.MovementBase;
-        if(!IsValid(Base) || !Base->IsRegistered() || Base->GetAttachParent() ||
+        if(!IsValid(Base) || !Base->IsRegistered() ||
            (AR && A.BoneName!=NAME_None) || (BR && B.BoneName!=NAME_None) ||
            (AR && BR && A.MovementBase!=B.MovementBase))return;
+        if(auto* Root=Base->GetAttachParent())
+        {
+            // Only the collision deck of an actual lift on a fixed root.
+            // The visual preview, decorations, nested movers and bones are ineligible.
+            auto* Lift=Cast<AUTLift>(Base->GetOwner());
+            if(!AR || !IsValid(Lift) || Lift->GetEncroachComponent()!=Base ||
+               !IsValid(Root) || !Root->IsRegistered() || Root->GetOwner()!=Lift ||
+               Lift->GetRootComponent()!=Root || Root->GetAttachParent() ||
+               Base->GetAttachSocketName()!=NAME_None || Base->GetWorld()!=P->GetWorld())return;
+            LiftRoot=Root; RootPos=Root->GetComponentLocation();
+            RootRot=Root->GetComponentQuat(); RootScale=Root->GetComponentScale();
+            DeckScale=Base->GetComponentScale(); bLiftDeck=true;
+            if(RootPos.ContainsNaN() || RootRot.ContainsNaN() || RootScale.ContainsNaN() ||
+               DeckScale.ContainsNaN())return;
+        }
         Platform=Base; Origin=Base->GetComponentLocation(); Rotation=Base->GetComponentQuat();
         Relative=AR?Origin+A.Location:P->GetActorLocation();
         Rep=BR?Origin+B.Location:P->GetActorLocation();
@@ -179,15 +206,23 @@ static bool ReadGapSample(const FBounds& H,ATeamArenaCharacter* P,float Now,
     for(int32 I=0;I<H.Num;++I)
     {
         const auto& S=H.Get(I);
+        // The end-of-tick bounds can precede the move saved at that same
+        // world time. Only accept its older move stamp at the exact boundary,
+        // with identical authoritative positions on the same verified lift.
+        const bool bLiftBoundary=Base.bLiftDeck && S.GameTime==LastMove &&
+            FMath::IsFinite(S.MoveTime) && S.MoveTime<LastMove && S.Actual==Last.Position;
         if(!S.bPose || !S.Base.bValid || S.Base.bBased!=Base.bBased ||
-           !FMath::IsFinite(S.GameTime) || S.GameTime<LastMove || S.MoveTime!=LastMove ||
+           !FMath::IsFinite(S.GameTime) || S.GameTime<LastMove ||
+           (S.MoveTime!=LastMove && !bLiftBoundary) ||
            S.GameTime>End || End-S.GameTime>.060f || S.Radius!=R || S.Height!=Half ||
            S.Actual.ContainsNaN())return false;
         if(Base.bBased)
         {
-            if(S.Base.Platform!=Base.Platform || !S.Base.Rotation.Equals(Base.Rotation,1.e-5f) ||
-               (S.Base.Origin-Base.Origin).SizeSquared2D()>.01f ||
-               FVector::DistSquared(S.Actual-S.Base.Origin,Local)>.01f ||
+            if(Base.bLiftDeck ? !S.Base.SameDeck(Base) :
+               (S.Base.bLiftDeck || S.Base.Platform!=Base.Platform ||
+                !S.Base.Rotation.Equals(Base.Rotation,1.e-5f) ||
+                (S.Base.Origin-Base.Origin).SizeSquared2D()>.01f))return false;
+            if(FVector::DistSquared(S.Actual-S.Base.Origin,Local)>.01f ||
                FVector::DistSquared(S.Actual,Newer)>FMath::Square(96.f))return false;
         }
         else if(!(S.Actual-Here).IsZero())return false;
@@ -278,7 +313,7 @@ static bool BoundsRange(const FBounds& H,const FLane& L,AUTCharacter* P,AUTWeapo
     const FBaseStamp* Reference=nullptr;
     auto AddBase=[&](const FBaseStamp& B)
     {
-        if(!B.bValid)return false;
+        if(!B.bValid || B.bLiftDeck)return false; // Keep exclusion behavior unchanged.
         if(!B.bBased)return true;
         if(!B.Platform.IsValid())return false;
         if(!Reference)Reference=&B;
