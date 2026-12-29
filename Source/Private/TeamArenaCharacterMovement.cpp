@@ -9,7 +9,7 @@
 #include "Engine/World.h"
 #include "Components/CapsuleComponent.h"   // GetScaledCapsuleSize in ComputeSlideVectorUT
 #include "Misc/App.h"                       // cached monotonic frame time
-
+#include "NCLiftSync.inl"
 
 // Only shorten normal ground batching for a negotiated frame
 // rifle at high connection speed. Never synthesize or combine saved moves.
@@ -94,6 +94,11 @@ FNetworkPredictionData_Client* UTeamArenaCharacterMovement::GetPredictionData_Cl
 
 void UTeamArenaCharacterMovement::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
+    if (CharacterOwner && CharacterOwner->Role != ROLE_Authority)
+    {
+        NCLiftSync::TickClient(CharacterOwner, DeltaTime);
+    }
+
 	// The body already depends on movement. Choose its animation rate before Super,
 	// which can itself request a pose for root motion; do not change tick ordering.
 	if (ATeamArenaCharacter* Character = Cast<ATeamArenaCharacter>(CharacterOwner))

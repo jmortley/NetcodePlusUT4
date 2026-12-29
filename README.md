@@ -249,6 +249,7 @@ cheat-gated.
 | `ncp.OrderPolicy` | 5 | Server-side. Order check on those weapons' hits against walls and nearer players at the shooter's full round-trip time. 0 = no player-order check. |
 | `ncp.LiftRewind` | 1 | Server. Retry a rejected hitscan claim once for a rider on a rising vertical lift, a missing newer move on the deck, or the start of an upward lift jump. Uses measured server positions, including strafing. Requires a direct capsule hit above the deck at shot time and clear sight past other cover and players. Set 0 to disable this retry. The separate fix for missing movement samples stays active. |
 | `ncp.LiftSmoothing` | 1 | Client. Smooth small vertical corrections to remote riders over up to 25 ms after the first frame. Collision updates immediately. Set 0 for stock UT smoothing. |
+| `ncp.LiftSync` | 1 | Client. Retry a missed vertical Generic Lift stop and recover when a stationary remote player overhangs the ledge. Set 0 to disable both retries. |
 | `ncp.FrameFastMoves` | 1 | Client. Send ground movement about every 8 ms while holding a click-frame weapon at a net rate of 72000 or more. 0 = previous 25 ms batching. |
 | `ncp.ProjectileOriginRewind` | 0 | Server-side, experimental. Spawn projectiles from the shooter's rewound historical position instead of the stock origin. 0 = stock origin (default, recommended). |
 | `ncp.FireProvenance` | 0 | Server-side diagnostics for the Hotfix 12 firing-authority gate: logs the `[NCFireAuth]` decision trail (SYNC / ACCEPT / BLOCK / SHOT / SPAWN / STOP). 0 = off (default); high volume when on. |
