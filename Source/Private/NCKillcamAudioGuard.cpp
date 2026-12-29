@@ -10,6 +10,135 @@
 #include "Sound/SoundBase.h"
 #include "UObject/UObjectIterator.h"
 #include "UTKillcamPlayback.h"
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+#include "Engine/DemoNetDriver.h"
+#include "Misc/Paths.h"
+#include "ModuleManager.h"
+#endif
+
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+namespace NCKillcamAL
+{
+	static TAutoConsoleVariable<int32> Reuse(
+		TEXT("ncp.KillcamALReuse"), 1,
+		TEXT("Keep live OpenAL weapon sounds during instant replay setup. 0 = stock, 1 = on, 2 = log skips."),
+		ECVF_Default);
+
+	using FEvent = FWorldDelegates::FWorldEvent;
+	static FDelegateHandle InitHandle;
+	static FDelegateHandle WorldHandle;
+
+	// UT creates a temporary world and then the playback map with an empty
+	// secondary Game context. The UWorld being constructed isn't usable yet.
+	static bool IsCreatingReplay()
+	{
+		for (const FWorldContext& Replay : GEngine->GetWorldContexts())
+		{
+			if (Replay.WorldType != EWorldType::Game || Replay.PIEInstance <= 0
+				|| !Replay.OwningGameInstance || Replay.World())
+			{
+				continue;
+			}
+			for (const FWorldContext& Primary : GEngine->GetWorldContexts())
+			{
+				if (Primary.WorldType != EWorldType::Game || Primary.PIEInstance != INDEX_NONE
+					|| Primary.OwningGameInstance != Replay.OwningGameInstance)
+				{
+					continue;
+				}
+				const UWorld* Live = Primary.World();
+				if (Live && Live->GetNetMode() == NM_Client && Live->DemoNetDriver
+					&& Live->DemoNetDriver->IsRecording())
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	// UE4.15 exposes its invocation list to derived events. Inspect a deep copy,
+	// never an engine-owned delegate instance while changing the live event.
+	struct FSnapshot : FEvent
+	{
+		explicit FSnapshot(const FEvent& Event) : FEvent(Event) {}
+
+		bool CopyPendingDeviceCall(const FAudioDevice* Device, FDelegate& Out) const
+		{
+			bool bSawGuard = false;
+			for (const FDelegateBase& Entry : GetInvocationList())
+			{
+				IDelegateInstance* Instance = GetDelegateInstanceProtectedHelper(Entry);
+				if (!Instance)
+				{
+					continue;
+				}
+				if (Instance->GetHandle() == WorldHandle)
+				{
+					bSawGuard = true;
+				}
+				else if (Instance->HasSameObject(Device))
+				{
+					// Fail open on a changed backend, multiple listeners or unexpected order.
+					if (bSawGuard || Out.IsBound() || Instance->GetType() != EDelegateInstanceType::RawMethod)
+					{
+						return false;
+					}
+					static_cast<TDelegateInstanceInterface*>(Instance)->CreateCopy(Out);
+					if (Out.GetHandle() != Instance->GetHandle())
+					{
+						return false;
+					}
+				}
+			}
+			return bSawGuard && Out.IsBound();
+		}
+	};
+
+	static void OnWorldCreation(UWorld*)
+	{
+		if (!IsInGameThread() || !GEngine || Reuse.GetValueOnGameThread() <= 0 || !IsCreatingReplay())
+		{
+			return;
+		}
+		FAudioDevice* Device = GEngine->GetMainAudioDevice();
+		FEvent& Event = FWorldDelegates::OnPostWorldCreation;
+		FEvent::FDelegate Setup;
+		if (!Device || !FModuleManager::Get().IsModuleLoaded(TEXT("ALAudio"))
+			|| !Event.IsBoundToObject(Device) || !FSnapshot(Event).CopyPendingDeviceCall(Device, Setup))
+		{
+			if (Reuse.GetValueOnGameThread() > 1)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("[NCP] Unrecognized OpenAL binding or order, keeping normal replay setup"));
+			}
+			return;
+		}
+
+		// 4.15 Broadcast walks backwards, ignores additions and defers compaction.
+		// Requeue the exact binding (including its original teardown handle) past
+		// the current dispatch, then our own guard. No raw pointer survives here.
+		// Live map loads still run the backend's normal setup.
+		Event.Remove(Setup.GetHandle());
+		Event.Add(MoveTemp(Setup));
+		const FDelegateHandle Previous = WorldHandle;
+		WorldHandle = Event.AddStatic(&OnWorldCreation);
+		Event.Remove(Previous);
+		if (Reuse.GetValueOnGameThread() > 1)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[NCP] Reused live OpenAL weapon sounds for replay world"));
+		}
+	}
+
+	static void OnEngineReady()
+	{
+		if (!WorldHandle.IsValid() && FModuleManager::Get().IsModuleLoaded(TEXT("ALAudio"))
+			&& FPaths::DirectoryExists(FPaths::Combine(FPaths::LaunchDir(), TEXT("AL_Sounds"))))
+		{
+			WorldHandle = FWorldDelegates::OnPostWorldCreation.AddStatic(&OnWorldCreation);
+		}
+	}
+}
+#endif
 
 namespace
 {
@@ -242,6 +371,12 @@ void RegisterNCKillcamAudioGuard()
 	{
 		return;
 	}
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+	if (!NCKillcamAL::InitHandle.IsValid())
+	{
+		NCKillcamAL::InitHandle = UEngine::OnPostEngineInit.AddStatic(&NCKillcamAL::OnEngineReady);
+	}
+#endif
 	if (!GNCKillcamAudioCleanupHandle.IsValid())
 	{
 		GNCKillcamAudioCleanupHandle = FWorldDelegates::OnWorldCleanup.AddStatic(
@@ -257,6 +392,12 @@ void RegisterNCKillcamAudioGuard()
 
 void UnregisterNCKillcamAudioGuard()
 {
+#if PLATFORM_WINDOWS && !UE_SERVER && !WITH_EDITOR
+	UEngine::OnPostEngineInit.Remove(NCKillcamAL::InitHandle);
+	FWorldDelegates::OnPostWorldCreation.Remove(NCKillcamAL::WorldHandle);
+	NCKillcamAL::InitHandle.Reset();
+	NCKillcamAL::WorldHandle.Reset();
+#endif
 	if (GNCKillcamAudioTickerHandle.IsValid())
 	{
 		FTicker::GetCoreTicker().RemoveTicker(GNCKillcamAudioTickerHandle);
