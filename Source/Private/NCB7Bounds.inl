@@ -22,6 +22,27 @@ struct FBaseStamp
             Platform==Live.Platform && Rotation.Equals(Live.Rotation,1.e-5f) &&
             (Origin-Live.Origin).SizeSquared2D()<=.01f;
     }
+    bool CaptureDeck(AUTCharacter* P,UPrimitiveComponent* Base)
+    {
+        bLiftDeck=false;
+        if(!IsValid(Base) || !Base->IsRegistered())return false;
+        auto* Root=Base->GetAttachParent();
+        // Only the collision deck of an actual lift on a fixed root.
+        // The visual preview, decorations, nested movers and bones are ineligible.
+        auto* Lift=Cast<AUTLift>(Base->GetOwner());
+        if(!IsValid(Lift) || Lift->GetEncroachComponent()!=Base ||
+           !IsValid(Root) || !Root->IsRegistered() || Root->GetOwner()!=Lift ||
+           Lift->GetRootComponent()!=Root || Root->GetAttachParent() ||
+           Base->GetAttachSocketName()!=NAME_None || Base->GetWorld()!=P->GetWorld())return false;
+        LiftRoot=Root; RootPos=Root->GetComponentLocation();
+        RootRot=Root->GetComponentQuat(); RootScale=Root->GetComponentScale();
+        DeckScale=Base->GetComponentScale();
+        if(RootPos.ContainsNaN() || RootRot.ContainsNaN() || RootScale.ContainsNaN() ||
+           DeckScale.ContainsNaN())return false;
+        Platform=Base; Origin=Base->GetComponentLocation(); Rotation=Base->GetComponentQuat();
+        bLiftDeck=!Origin.ContainsNaN() && !Rotation.ContainsNaN();
+        return bLiftDeck;
+    }
     void Capture(AUTCharacter* P)
     {
         bBased=false; bValid=false; bLiftDeck=false; LiftRoot.Reset();
@@ -34,21 +55,7 @@ struct FBaseStamp
         if(!IsValid(Base) || !Base->IsRegistered() ||
            (AR && A.BoneName!=NAME_None) || (BR && B.BoneName!=NAME_None) ||
            (AR && BR && A.MovementBase!=B.MovementBase))return;
-        if(auto* Root=Base->GetAttachParent())
-        {
-            // Only the collision deck of an actual lift on a fixed root.
-            // The visual preview, decorations, nested movers and bones are ineligible.
-            auto* Lift=Cast<AUTLift>(Base->GetOwner());
-            if(!AR || !IsValid(Lift) || Lift->GetEncroachComponent()!=Base ||
-               !IsValid(Root) || !Root->IsRegistered() || Root->GetOwner()!=Lift ||
-               Lift->GetRootComponent()!=Root || Root->GetAttachParent() ||
-               Base->GetAttachSocketName()!=NAME_None || Base->GetWorld()!=P->GetWorld())return;
-            LiftRoot=Root; RootPos=Root->GetComponentLocation();
-            RootRot=Root->GetComponentQuat(); RootScale=Root->GetComponentScale();
-            DeckScale=Base->GetComponentScale(); bLiftDeck=true;
-            if(RootPos.ContainsNaN() || RootRot.ContainsNaN() || RootScale.ContainsNaN() ||
-               DeckScale.ContainsNaN())return;
-        }
+        if(Base->GetAttachParent() && (!AR || !CaptureDeck(P,Base)))return;
         Platform=Base; Origin=Base->GetComponentLocation(); Rotation=Base->GetComponentQuat();
         Relative=AR?Origin+A.Location:P->GetActorLocation();
         Rep=BR?Origin+B.Location:P->GetActorLocation();
@@ -67,9 +74,53 @@ struct FBirth
     float Radius=0.f, Creation=0.f;
     double At=0.;
 };
+// Independent of the replicated base used by the bystander and gap checks.
+// Keep measuring the actual deck briefly after takeoff. Never infer its
+// motion from an airborne pawn, or keep the pawn based after it jumps.
+struct FLiftFrame
+{
+    bool bRiding=false, bFlying=false;
+    float Z=0.f, Top=0.f, Launch=0.f;
+
+    void Capture(ATeamArenaCharacter* P,const FBaseStamp& Base,const FLiftFrame* Prev,
+                 FBaseStamp& Reference,float Time)
+    {
+        *this=FLiftFrame();
+        auto* Move=P->UTCharacterMovement;
+        if(!Move || P->bIsCrouched || Move->bIsFloorSliding || Move->bJustTeleported)return;
+        if(Base.bValid && Base.bLiftDeck && Base.Platform.IsValid() &&
+           Base.Platform.Get()==P->GetMovementBase() &&
+           Move->IsMovingOnGround())
+        {
+            Reference=Base;
+            Z=Base.Origin.Z;
+            bRiding=true;
+        }
+        else
+        {
+            if(!Prev || (!Prev->bRiding && !Prev->bFlying) || P->GetMovementBase() ||
+               !Move->IsFalling() || !P->GetRootComponent() ||
+               P->GetRootComponent()->GetAttachParent())return;
+            Launch=Prev->bFlying ? Prev->Launch : Time;
+            if(Time<Launch || Time-Launch>.500f || P->GetVelocity().ContainsNaN() ||
+               P->GetVelocity().Z<=0.f)return;
+            // The replicated base can trail the first unbased server tick.
+            const auto& Rep=P->GetReplicatedBasedMovement();
+            if(Rep.HasRelativeLocation() && (Prev->bFlying || Rep.BoneName!=NAME_None ||
+               Rep.MovementBase!=Reference.Platform.Get()))return;
+            FBaseStamp Current;
+            if(!Current.CaptureDeck(P,Reference.Platform.Get()) || !Current.SameDeck(Reference))return;
+            Z=Current.Origin.Z;
+            bFlying=true;
+        }
+        Top=Reference.Platform.Get()->Bounds.GetBox().Max.Z;
+        if(!FMath::IsFinite(Top))bRiding=bFlying=false;
+    }
+};
 struct FBoundSample
 {
     FBaseStamp Base;
+    FLiftFrame Lift;
     double At=0.;
     float GameTime=0.f,MoveTime=0.f,Height=0.f;
     bool bPose=false;
@@ -80,6 +131,7 @@ struct FBoundSample
 };
 struct FBounds
 {
+    FBaseStamp LiftReference;
     TWeakObjectPtr<APlayerState> Player;
     TWeakObjectPtr<UCapsuleComponent> Capsule;
     int32 Id=INDEX_NONE,Cursor=-1,Num=0;
@@ -120,6 +172,7 @@ struct FBounds
         A.Height=C->GetScaledCapsuleHalfHeight();
         A.bPose=bPose;
         A.Base.Capture(P);
+        A.Lift.Capture(P,A.Base,Num>1?&Get(1).Lift:nullptr,LiftReference,GameTime);
         A.Net=P->UTReplicatedMovement.Location; A.Radius=C->GetScaledCapsuleRadius();
         A.Sent.Reset();
         if(!Change)

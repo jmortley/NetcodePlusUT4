@@ -7381,13 +7381,10 @@ void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& End
             LastHitscanPaddedRadius = 0.f;
         }
     }
-    // A live deck can cut off a valid historical shot. Do not retry an
-    // intervening player, an ambiguous order or a rejected history.
+    // Retry only the original claim with an independent lift history.
+    // An intervening player or a broken movement bracket still vetoes it.
     bool bLiftContact=false;
-    if(!BestTarget && bLiftCandidate && (!bBlockedFrame ||
-       !FCString::Strcmp(Observed->Order.Reason,TEXT("solid")) ||
-       !FCString::Strcmp(Observed->Order.Reason,TEXT("solid_full")) ||
-       !FCString::Strcmp(Observed->Order.Reason,TEXT("miss"))) &&
+    if(!BestTarget && bLiftCandidate && NCFrameShot::LiftRetryAllowed(Observed->Order,bBlockedFrame) &&
        NCFrameShot::TryLiftContact(*Observed,UTOwner,ReceivedHitScanHitChar,EndTrace,Hit,
            RayCapsuleEntryDistance,BestPoint,BestCapsulePoint,BestCollisionRadius))
     {
