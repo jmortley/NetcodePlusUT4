@@ -1,6 +1,7 @@
 
 #include "UTWeaponFix.h"
 #include "NCFireAnchor.h"
+#include "NCPlusPerformanceSettings.h"
 #include "NCPlusVersionGate.h"
 #include "NCFireDiagnostics.h"
 #include "NCClientFireTiming.h"
@@ -3578,8 +3579,11 @@ void AUTWeaponFix::FireShot()
              (CurrentFireMode < 2 && IsA<AUTPlusFlakCannon>()) ||
              (CurrentFireMode == 1 && (IsA<AUTWeap_Minigun_Plus>() || NCRegularShock(this))));
         const FRotator DispatchAim = ClientRot;
+        // Sample F5 once per input. Legacy 329 already uses the previous
+        // direction for fresh projectiles, with the stricter 25 ms limit.
+        const bool bClickFrameAim = NCPlusPerformanceSettings::GetClickFrameAim();
         const bool bProjectileFrame = bLaunch && NCProjectileFrameAim.GetValueOnGameThread() == 1 &&
-            NCFrameView::ProjectileAim(this, UTOwner, ClientRot);
+            NCFrameView::SubmittedAim(this, UTOwner, ClientRot, bClickFrameAim);
         if (bLaunch && NCProjectileTrace.GetValueOnGameThread())
             UE_LOG(LogUTWeaponFix,Log,TEXT("[NCProj] AIM weapon=%s mode=%d event=%d applied=%d dispatch=%.4f,%.4f selected=%.4f,%.4f reason=%s"),
                 *GetName(), CurrentFireMode, NextEventIndex, int(bProjectileFrame),
@@ -3589,13 +3593,25 @@ void AUTWeaponFix::FireShot()
         NCFrameShot::FScope LocalFrame;
         TGuardValue<NCFrameShot::FScope*> FrameScope(NCFrameShot::Trace, &LocalFrame);
         NCFrameShot::FPacket Ordinary;
-        Ordinary.Aim = ClientRot;
+        // Only the opt-in path selects the angle independently of the
+        // historical eye/body offer. Legacy keeps dispatch aim for fallback.
         const bool bEligible = !bBufferedShockDispatch && UTOwner && bFPFireFromCenter &&
             NCFrameShot::Enabled() && IsDrawnViewRifle(this, CurrentFireMode) &&
             bTrackHitScanReplication && InstantHitInfo.IsValidIndex(CurrentFireMode) &&
             InstantHitInfo[CurrentFireMode].DamageType != nullptr &&
             InstantHitInfo[CurrentFireMode].ConeDotAngle <= 0.f &&
             (!ProjClass.IsValidIndex(CurrentFireMode) || !ProjClass[CurrentFireMode]);
+        const bool bRiflePeer = bEligible && (!bClickFrameAim || NCFireAnchor::Mode() == 1) &&
+            NCFrameShot::PeerFor(this, UTOwner);
+        const bool bRifleAim = bClickFrameAim && bRiflePeer &&
+            NCFrameView::SubmittedAim(this, UTOwner, ClientRot, true);
+        Ordinary.Aim = ClientRot;
+        if (bRifleAim || bProjectileFrame)
+        {
+            // Scope before *both* traces, including a valid zero rotation.
+            CachedTransactionalRotation = ClientRot;
+            ScopedTransactionalAimWeapons.Add(this);
+        }
         if (bEligible)
         {
             NCFrameHistory::Reference Ref;
@@ -3603,11 +3619,14 @@ void AUTWeaponFix::FireShot()
             FVector Eye = FVector::ZeroVector;
             const float Stamp = UTOwner->GetCurrentSynchTime(false);
             const float Muzzle = bFPIgnoreInstantHitFireOffset ? 0.f : FireOffset.X;
-            const TCHAR* Why = !NCFrameShot::PeerFor(this, UTOwner) ? TEXT("peer") :
+            const TCHAR* Why = !bRiflePeer ? TEXT("peer") :
+                bClickFrameAim && !bRifleAim ? NCFrameView::Reason() :
                 (Stamp <= 0.f || Stamp == 1.f) ? TEXT("stamp") :
                 !NCFrameView::Ready(this, UTOwner, Aim, Eye) ? NCFrameView::Reason() :
                 NCFrameHistory::Read(UTOwner, this, Stamp, Ref, Eye, Aim, Muzzle, false);
-            if (FCString::Strcmp(Why,TEXT("ok")) == 0 && NCCoreLane(this,GetFireStartLoc(),ClientRot.Vector(),Eye,Aim.Vector()))
+            // A live core still takes the ordinary combo path. Only the historical
+            // origin and targets are vetoed, never the selected camera direction.
+            if (FCString::Strcmp(Why,TEXT("ok")) == 0 && NCCoreLane(this,GetFireStartLoc(),Ordinary.Aim.Vector(),Eye,Aim.Vector()))
                 Why = TEXT("core");
             if (FCString::Strcmp(Why,TEXT("ok")) == 0)
             {
@@ -3637,21 +3656,21 @@ void AUTWeaponFix::FireShot()
                 LocalFrame.Mode = CurrentFireMode;
                 LocalFrame.Start = Eye + Aim.Vector()*Muzzle;
                 LocalFrame.bView = true;
-                ClientRot = Aim;
+                if (!bClickFrameAim)
+                {
+                    // Original 329 switches direction only for the second trace
+                    // once the historical offer has cleared every local check.
+                    ClientRot = Aim;
+                    CachedTransactionalRotation = ClientRot;
+                    ScopedTransactionalAimWeapons.Add(this);
+                }
             }
             if (NCFrameShot::Debug())
-                UE_LOG(LogUTWeaponFix,Log,TEXT("[NCFrame] CLIENT event=%d applied=%d reason=%s"),
-                    NextEventIndex,int(LocalFrame.bView),Why);
+                UE_LOG(LogUTWeaponFix,Log,TEXT("[NCFrame] CLIENT event=%d applied=%d reason=%s submitted=%d consistent=%d"),
+                    NextEventIndex,int(LocalFrame.bView),Why,int(bRifleAim || LocalFrame.bView),int(bClickFrameAim));
         }
 
-		// A buffered Shock shot was scoped by its payload callback before this
-		// pretrace. Normal shots retain their existing timing path.
-		if (bBufferedShockDispatch || LocalFrame.bView || bProjectileFrame)
-		{
-			CachedTransactionalRotation = ClientRot;
-			ScopedTransactionalAimWeapons.Add(this);
-		}
-		//EarliestFireTime = 0.f;
+        // Buffered Shock was scoped separately by its payload callback.
 
 		uint8 ZOffset = 0;
 		if (UTOwner)
@@ -3793,33 +3812,6 @@ void AUTWeaponFix::FireShot()
 			}
 		}
 
-		// Client-side hitsound prediction for hitscan weapons.
-		// Team-aware: predicting the ENEMY cue for a teammate (who on a no-FF
-		// server takes no damage at all) is worse feedback than silence.
-		if (ClientHitChar != nullptr && Role != ROLE_Authority &&
-			bHighConfidenceHitsoundGeometry &&
-			IsHighConfidencePredictedHitsoundTarget(ClientHitChar))
-		{
-			AClientHitsounds* HitsoundsMut = FindClientHitsoundsMutator();
-			if (HitsoundsMut)
-			{
-				AUTGameState* HitsoundGS = GetWorld()->GetGameState<AUTGameState>();
-				const bool bFriendlyTarget = HitsoundGS && HitsoundGS->OnSameTeam(UTOwner, ClientHitChar);
-				const int32 Estimate = GetPredictedHitsoundDamage(CurrentFireMode, !ClientHeadOffset.IsZero());
-				// Check before amp scaling and the friendly zero-damage cue. A
-				// deferred prediction must never arm the duplicate-sound timer.
-				if (Estimate != INDEX_NONE)
-				{
-					const int32 EstDamage = UTOwner
-						? FMath::TruncToInt(UTOwner->DamageScaling * (float)Estimate) : Estimate;
-					if (bFriendlyTarget || EstDamage > 0)
-					{
-						HitsoundsMut->PlayClientPredictedHitsound(EstDamage, bFriendlyTarget);
-					}
-				}
-			}
-		}
-
 		const float ClientTimestamp = GetWorld()->GetGameState()->GetServerWorldTimeSeconds();
 		if (RocketPrimaryDiagFor(this, CurrentFireMode))
 		{
@@ -3852,6 +3844,42 @@ void AUTWeaponFix::FireShot()
 			}
 		}
         const float ClientMoveTime = UTOwner ? UTOwner->GetCurrentSynchTime(false) : -1.f;
+        if (bClickFrameAim && LocalFrame.bView && (LocalFrame.bIncomplete || ClientMoveTime != Ordinary.Stamp))
+        {
+            // No offer will be sent. Use the ordinary origin and claim for
+            // the local effect as well as the commit and its retries.
+            bHighConfidenceHitsoundGeometry = false;
+            LocalFrame.bView = false;
+            ClientHitChar = Ordinary.Claim.Get();
+            ClientHeadOffset = Ordinary.Head;
+        }
+
+		// Client-side hitsound prediction for hitscan weapons.
+		// Team-aware: predicting the ENEMY cue for a teammate (who on a no-FF
+		// server takes no damage at all) is worse feedback than silence.
+		if (ClientHitChar != nullptr && Role != ROLE_Authority &&
+			bHighConfidenceHitsoundGeometry &&
+			IsHighConfidencePredictedHitsoundTarget(ClientHitChar))
+		{
+			AClientHitsounds* HitsoundsMut = FindClientHitsoundsMutator();
+			if (HitsoundsMut)
+			{
+				AUTGameState* HitsoundGS = GetWorld()->GetGameState<AUTGameState>();
+				const bool bFriendlyTarget = HitsoundGS && HitsoundGS->OnSameTeam(UTOwner, ClientHitChar);
+				const int32 Estimate = GetPredictedHitsoundDamage(CurrentFireMode, !ClientHeadOffset.IsZero());
+				// Check before amp scaling and the friendly zero-damage cue. A
+				// deferred prediction must never arm the duplicate-sound timer.
+				if (Estimate != INDEX_NONE)
+				{
+					const int32 EstDamage = UTOwner
+						? FMath::TruncToInt(UTOwner->DamageScaling * (float)Estimate) : Estimate;
+					if (bFriendlyTarget || EstDamage > 0)
+					{
+						HitsoundsMut->PlayClientPredictedHitsound(EstDamage, bFriendlyTarget);
+					}
+				}
+			}
+		}
         const FVector ClientFireLoc = GetFireStartLoc();
         if (NCFireDiagnostics::Enabled()) NCFireDiagnostics::Record(this, TEXT("SEND"), CurrentFireMode, NextEventIndex, 0,
             NCFireDiagnostics::WireTimestamp(ClientTimestamp));
@@ -8551,6 +8579,12 @@ else
 {
     NewProjectile->InitFakeProjectile(OwningPlayer);
 
+    if (CapturedFireMode == 1 && bIsFlakShell)
+    {
+        if (auto* Shell = Cast<AUTPlusProj_FlakShell>(NewProjectile))
+            Shell->MarkPrediction(this, CapturedEventIndex);
+    }
+
     // Track against the immutable logical shot captured before any high-ping delay.
     // CurrentFireMode and ClientFireEventIndex may have moved on while the timer slept.
     PendingFakeProjectiles.Add(FPendingFakeProjectile(NewProjectile, CapturedEventIndex, CapturedFireMode));
@@ -10528,6 +10562,11 @@ void AUTWeaponFix::ClientConfirmFireEvent_Implementation(uint8 FireModeNum, int3
             if (Pending.Projectile.IsValid())
             {
 				AUTProjectile* Fake = Pending.Projectile.Get();
+				if (Pending.FireMode == 1 && Pending.EventIndex == InAuthorizedEventIndex)
+				{
+					if (auto* Shell = Cast<AUTPlusProj_FlakShell>(Fake))
+						Shell->AcknowledgePrediction(this, InAuthorizedEventIndex);
+				}
 				const bool bExistingRetentionType = Fake->IsA(AUTPlusProj_ShockBall::StaticClass())
 					|| Fake->IsA(AUTPlusProj_Rocket::StaticClass());
 				const bool bFlakRetentionType =

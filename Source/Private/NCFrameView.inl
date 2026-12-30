@@ -2,6 +2,7 @@
 // rendering, not the current control rotation or a render-thread completion.
 // No render fence, actor mutation, aim adjustment, or network side effects.
 #pragma once
+#include "NCShotPresentation.h"
 
 #if !UE_SERVER
 #include "Engine/Engine.h"
@@ -21,7 +22,7 @@ namespace NCFrameView
 {
 #if UE_SERVER
     static inline void Start() {}
-    static inline bool ProjectileAim(AUTWeaponFix*, AUTCharacter*, FRotator&) { return false; }
+    static inline bool SubmittedAim(AUTWeaponFix*, AUTCharacter*, FRotator&, bool) { return false; }
     static int32 Count() { return 0; }
     static bool Head(AUTCharacter*, FVector&, FVector&) { return false; }
     static inline bool Ready(AUTWeaponFix*, AUTCharacter*, FRotator&, FVector&) { return false; }
@@ -182,8 +183,8 @@ namespace NCFrameView
         S.Position = Shooter->GetActorLocation();
         S.bCrouched = Shooter->bIsCrouched;
         S.bSliding = Shooter->UTCharacterMovement->bIsFloorSliding;
-        // Projectile launches need only a valid first-person view. A remote
-        // player's mesh, visibility or stance must not affect launch direction.
+        // Capture rotation before validating historical bodies. Another pawn's
+        // visibility or stance must not change the local firing direction.
         S.bHaveAim = true;
         if (!bBodies) return TEXT("AimOnly");
         AUTGameState* GS = World->GetGameState<AUTGameState>();
@@ -254,7 +255,7 @@ namespace NCFrameView
         Registration.Exit = FCoreDelegates::OnPreExit.AddRaw(&Registration, &FRegistration::Stop);
     }
 
-    static bool FreshView(FSnapshot& S, AUTWeaponFix* Weapon, AUTCharacter* Shooter)
+    static bool FreshView(FSnapshot& S, AUTWeaponFix* Weapon, AUTCharacter* Shooter, bool bDirectionOnly)
     {
         if (S.Frame + 1u != GFrameCounter) return S.Reject(TEXT("ViewFrame"));
         UWorld* World = S.World.Get();
@@ -267,8 +268,7 @@ namespace NCFrameView
             return S.Reject(TEXT("ViewIdentity"));
         const float Age = World->GetTimeSeconds() - S.Time;
         const double Elapsed = FPlatformTime::Seconds() - S.RealTime;
-        if (!FMath::IsFinite(Age) || Age <= 0.f || Age > .025f ||
-            FMath::Abs(Age - World->GetDeltaSeconds()) > .002f || Elapsed < 0. || Elapsed > .050)
+        if (!NCShotPresentation::FreshTime(Age, Elapsed, World->GetDeltaSeconds(), bDirectionOnly))
             return S.Reject(TEXT("ViewAge"));
         const FVector Position = Shooter->GetActorLocation();
         if (S.Position.ContainsNaN() || Position.ContainsNaN() ||
@@ -280,11 +280,11 @@ namespace NCFrameView
         return true;
     }
 
-    static bool ProjectileAim(AUTWeaponFix* Weapon, AUTCharacter* Shooter, FRotator& OutAim)
+    static bool SubmittedAim(AUTWeaponFix* Weapon, AUTCharacter* Shooter, FRotator& OutAim, bool bDirectionOnly)
     {
         FSnapshot& S = Snapshot();
         if (!S.bHaveAim) return S.Reject(S.Invalid ? S.Invalid : TEXT("NoView"));
-        if (!FreshView(S, Weapon, Shooter)) return false;
+        if (!FreshView(S, Weapon, Shooter, bDirectionOnly)) return false;
         OutAim = S.Aim;
         return true;
     }
@@ -294,7 +294,7 @@ namespace NCFrameView
         FSnapshot& S = Snapshot();
         S.bReady = false;
         if (S.Invalid) return S.Reject(S.Invalid);
-        if (!FreshView(S, Weapon, Shooter)) return false;
+        if (!FreshView(S, Weapon, Shooter, false)) return false;
         UWorld* World = S.World.Get();
         int32 Count = 0;
         AUTGameState* GS = World->GetGameState<AUTGameState>();

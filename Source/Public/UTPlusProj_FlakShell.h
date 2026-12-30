@@ -29,6 +29,13 @@ public:
 	class AUTWeaponFix* FiringWeapon = nullptr;
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
+	// Local prediction bookkeeping only. Never use the client's fire sequence as a ShotId.
+	void MarkPrediction(AUTWeaponFix* Weapon, int32 Event);
+	void AcknowledgePrediction(AUTWeaponFix* Weapon, int32 Event);
+	virtual void BeginPlay() override;
+	virtual void PostNetReceiveLocationAndRotation() override;
+	virtual void TickActor(float DeltaTime, ELevelTick TickType, FActorTickFunction& TickFunction) override;
+
 	/** Stock accepts every gravity projectile candidate. Flak shells instead require an
 	 * unpaired live fake from the same instigator and a compatible ballistic phase. */
 	virtual bool CanMatchFake(AUTProjectile* InFakeProjectile, const FVector& VelDir) const override;
@@ -38,13 +45,25 @@ public:
 
 	// Server-first explosion visual (mirrors AUTPlusProj_Rocket): when the replicated real
 	// resolves before its visible fake, drive the fake to play the authoritative explosion at
-	// truth instead of vanishing mid-air. No soft-sync — the shell arcs under gravity, which the
-	// rocket's straight-line phase correction does not model (and is gated off for it anyway).
+	// truth instead of vanishing mid-air. Visual correction never steers the real shell.
 	virtual void Explode_Implementation(const FVector& HitLocation, const FVector& HitNormal,
 		UPrimitiveComponent* HitComp = nullptr) override;
 	virtual void ShutDown() override;
 
 private:
+	bool EvaluateFake(AUTProjectile* Fake, bool* bVisualDuplicate) const;
+	void RetireDuplicate();
+	void ApplyVisualOffset(const FVector& WorldOffset, USceneComponent* StockUpdated);
+
+	TWeakObjectPtr<AUTWeaponFix> PredictionWeapon;
+	int32 PredictionEvent = INDEX_NONE;
+	bool bAcknowledged = false;
+	TWeakObjectPtr<AUTPlusProj_FlakShell> RejectedPrediction;
+	FVector InitialCorrection = FVector::ZeroVector;
+	FVector AppliedCorrection = FVector::ZeroVector;
+	float CorrectionStart = 0.f;
+	float CorrectionDuration = 0.f;
+
 	// Re-entrancy guard for the ShutDown->Explode fallback (see .cpp).
 	bool bForcingShutdownExplosion;
 };

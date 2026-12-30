@@ -22,6 +22,9 @@ namespace NCPlusPerformanceSettings
 	 *  [InstagibCTF] bShowDeathBlood in Mod.ini; defaults to true. */
 	NETCODEPLUS_API bool GetShowDeathBlood();
 
+	/** F5 opt-in to consistent click-frame direction. False preserves original 329 timing. */
+	NETCODEPLUS_API bool GetClickFrameAim();
+
 	/**
 	 * Clamp, cache and persist a new client-local overlay distance. The cached
 	 * value takes effect immediately; no map restart or config read is required.

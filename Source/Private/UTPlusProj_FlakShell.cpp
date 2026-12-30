@@ -5,6 +5,10 @@
 #include "UTWeaponFix.h"
 #include "UTCharacter.h"
 #include "UTProjectileMovementComponent.h"
+#include "UTPlayerController.h"
+#include "Components/MeshComponent.h"
+#include "Particles/ParticleSystemComponent.h"
+#include "NCShotPresentation.h"
 #include "HAL/IConsoleManager.h"
 #include "Net/UnrealNetwork.h"
 
@@ -78,7 +82,12 @@ void AUTPlusProj_FlakShell::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>
 
 bool AUTPlusProj_FlakShell::CanMatchFake(AUTProjectile* InFakeProjectile, const FVector& VelDir) const
 {
-	(void)VelDir; // Stock's gravity path ignores this entirely; the gates below use full velocity.
+	return EvaluateFake(InFakeProjectile, nullptr);
+}
+
+bool AUTPlusProj_FlakShell::EvaluateFake(AUTProjectile* InFakeProjectile, bool* bVisualDuplicate) const
+{
+	if (bVisualDuplicate) *bVisualDuplicate = false;
 
 	if (InFakeProjectile == nullptr)
 	{
@@ -197,12 +206,19 @@ bool AUTPlusProj_FlakShell::CanMatchFake(AUTProjectile* InFakeProjectile, const 
 			const float MaxVelocityError = FMath::Clamp(
 				CVarFlakShellMatchFakeMaxVelError.GetValueOnGameThread(), 16.f, 2000.f);
 			bTrajectoryOK = PositionError <= MaxPositionError && VelocityError <= MaxVelocityError;
+			if (bVisualDuplicate && PositionError > MaxPositionError && VelocityError <= MaxVelocityError &&
+				RealHorizontalSpeed >= 10.f && FakeHorizontalSpeed >= 10.f)
+			{
+				*bVisualDuplicate = NCShotPresentation::PossibleDuplicate(
+					GetWorld()->GetTimeSeconds() - InFakeProjectile->CreationTime, HorizontalDot,
+					PhaseTime, PositionError, VelocityError);
+			}
 		}
 	}
 
 	const bool bMatch = bExactClass && bSameWorld && bLiveReal && bLiveFake
 		&& bSameInstigator && bHasMovement && bDistanceOK && bDirectionOK && bPhaseOK && bTrajectoryOK;
-	if (CVarFlakShellPairDebug.GetValueOnGameThread() > 0)
+	if (!bVisualDuplicate && CVarFlakShellPairDebug.GetValueOnGameThread() > 0)
 	{
 		UE_LOG(LogFlakShellPair, Warning,
 			TEXT("[FlakShellPair] %s real=%s fake=%s class=%d world=%d liveReal=%d liveFake=%d inst=%d move=%d dist=%.1f/%.1f hdot=%.4f dir=%d phase=%.4f phaseOK=%d posErr=%.1f velErr=%.1f traj=%d realInst=%s fakeInst=%s fakeAge=%.3f"),
@@ -217,6 +233,130 @@ bool AUTPlusProj_FlakShell::CanMatchFake(AUTProjectile* InFakeProjectile, const 
 	}
 
 	return bMatch;
+}
+
+void AUTPlusProj_FlakShell::MarkPrediction(AUTWeaponFix* Weapon, int32 Event)
+{
+	PredictionWeapon = Weapon;
+	PredictionEvent = Event;
+}
+
+void AUTPlusProj_FlakShell::AcknowledgePrediction(AUTWeaponFix* Weapon, int32 Event)
+{
+	// An ACK alone cannot identify the replicated actor. It can also arrive
+	// before that actor, so keep the ball visible until we have both.
+	if (bFakeClientProjectile && PredictionWeapon.Get() == Weapon && Event > 0 && Event == PredictionEvent)
+		bAcknowledged = true;
+}
+
+void AUTPlusProj_FlakShell::BeginPlay()
+{
+	Super::BeginPlay();
+	// Let UT finish iterating FakeProjectiles and pairing normally first.
+	if (Role == ROLE_Authority || GetNetMode() != NM_Client || !bHasSpawnedFully || bFakeClientProjectile ||
+		bExploded || bTearOff || IsPendingKillPending() || MyFakeProjectile || !ShotId ||
+		!IsValid(FiringWeapon) || !IsValid(Instigator) || !Instigator->IsLocallyControlled()) return;
+	auto* PC = Cast<AUTPlayerController>(Instigator->Controller);
+	if (!PC) return;
+
+	AUTPlusProj_FlakShell* Candidate = nullptr;
+	for (AUTProjectile* Projectile : PC->FakeProjectiles)
+	{
+		auto* Fake = Cast<AUTPlusProj_FlakShell>(Projectile);
+		if (!IsValid(Fake) || Fake->PredictionWeapon.Get() != FiringWeapon ||
+			Fake->GetClass() != GetClass() || Fake->Instigator != Instigator ||
+			!Fake->bFakeClientProjectile || Fake->MasterProjectile || Fake->bExploded) continue;
+		if (Candidate) return; // Ambiguous. Never discard a different shot.
+		Candidate = Fake;
+	}
+	if (!Candidate) return;
+	bool bDuplicate = false;
+	EvaluateFake(Candidate, &bDuplicate);
+	if (bDuplicate)
+	{
+		RejectedPrediction = Candidate;
+		RetireDuplicate();
+	}
+}
+
+void AUTPlusProj_FlakShell::RetireDuplicate()
+{
+	auto* Fake = RejectedPrediction.Get();
+	if (!Fake || !IsValid(Instigator) || !Instigator->IsLocallyControlled() ||
+		!IsValid(FiringWeapon) || Fake->PredictionWeapon.Get() != FiringWeapon ||
+		Fake->Instigator != Instigator || Fake->MasterProjectile || MyFakeProjectile ||
+		Fake->bExploded || bExploded || bTearOff || IsPendingKillPending() ||
+		GetWorld()->GetTimeSeconds() - Fake->CreationTime > .45f)
+	{
+		RejectedPrediction.Reset();
+		return;
+	}
+	if (!Fake->bAcknowledged) return; // Cross-channel order. Retry only this candidate.
+	RejectedPrediction.Reset();
+	if (auto* PC = Cast<AUTPlayerController>(Instigator->Controller))
+	{
+		if (!PC->FakeProjectiles.RemoveSingle(Fake)) return;
+		if (CVarFlakShellPairDebug.GetValueOnGameThread() > 0)
+			UE_LOG(LogFlakShellPair, Log, TEXT("[FlakVisual] retire event=%d replica=%s fake=%s"),
+				Fake->PredictionEvent, *GetName(), *Fake->GetName());
+		// The replica remains visible and unpaired. No extra explosion, impact
+		// notification or transfer of the authority's hit-claim identity.
+		Fake->Destroy();
+	}
+}
+
+void AUTPlusProj_FlakShell::ApplyVisualOffset(const FVector& WorldOffset, USceneComponent* StockUpdated)
+{
+	USceneComponent* Root = GetRootComponent();
+	if (!Root) return;
+	const FVector Local = Root->GetComponentTransform().InverseTransformVector(WorldOffset);
+	// Direct visual children only. Attached trails inherit their mesh's offset.
+	// Stock rewrites the muzzle offset during its first 100 ms.
+	for (USceneComponent* Child : Root->GetAttachChildren())
+	{
+		if (IsValid(Child) && (Child->IsA<UMeshComponent>() || Child->IsA<UParticleSystemComponent>()))
+		{
+			const FVector Base = Child == StockUpdated ? Child->RelativeLocation : Child->RelativeLocation - AppliedCorrection;
+			Child->SetRelativeLocation(Base + Local);
+		}
+	}
+	AppliedCorrection = Local;
+}
+
+void AUTPlusProj_FlakShell::PostNetReceiveLocationAndRotation()
+{
+	// Called on the visible fake both at pairing and on the forced second
+	// movement update. Preserve visual continuity across overlapping updates.
+	const bool bVisual = bFakeClientProjectile && IsValid(MasterProjectile) &&
+		MasterProjectile->MyFakeProjectile == this && !bExploded;
+	const FVector Before = bVisual ? GetActorLocation() +
+		GetActorTransform().TransformVector(AppliedCorrection) : FVector::ZeroVector;
+	Super::PostNetReceiveLocationAndRotation();
+	if (!bVisual || bExploded || IsPendingKillPending() || !IsValid(MasterProjectile) ||
+		MasterProjectile->bExploded || !MasterProjectile->ProjectileMovement || !ProjectileMovement) return;
+
+	// Stock copies pre-catchup velocity, then advances gravity only on the real.
+	ProjectileMovement->Velocity = MasterProjectile->ProjectileMovement->Velocity;
+	ProjectileMovement->UpdateComponentVelocity();
+	InitialCorrection = Before - GetActorLocation();
+	CorrectionStart = GetWorld()->GetTimeSeconds();
+	CorrectionDuration = NCShotPresentation::CorrectionTime(InitialCorrection.Size());
+	ApplyVisualOffset(CorrectionDuration > 0.f ? InitialCorrection : FVector::ZeroVector, nullptr);
+}
+
+void AUTPlusProj_FlakShell::TickActor(float DeltaTime, ELevelTick TickType, FActorTickFunction& TickFunction)
+{
+	USceneComponent* StockUpdated = OffsetVisualComponent;
+	Super::TickActor(DeltaTime, TickType, TickFunction);
+	if (&TickFunction != &PrimaryActorTick || IsPendingKillPending()) return;
+	if (RejectedPrediction.IsValid()) RetireDuplicate();
+	if (CorrectionDuration > 0.f && !bExploded)
+	{
+		const float Age = GetWorld()->GetTimeSeconds() - CorrectionStart;
+		const float Weight = FMath::Clamp(1.f - Age / CorrectionDuration, 0.f, 1.f);
+		ApplyVisualOffset(InitialCorrection * Weight, StockUpdated);
+		if (Weight <= 0.f) CorrectionDuration = 0.f;
+	}
 }
 
 void AUTPlusProj_FlakShell::Explode_Implementation(const FVector& HitLocation, const FVector& HitNormal,

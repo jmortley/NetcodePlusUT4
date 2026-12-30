@@ -16,6 +16,7 @@ namespace
 		CharacterOverlayDistanceDefault * CharacterOverlayDistanceDefault;
 	// -1 = not loaded, 0 = disabled, 1 = enabled.
 	int8 ShowDeathBlood = -1;
+	int8 ClickFrameAim = -1;
 
 	FString GetModIniPath()
 	{
@@ -85,6 +86,17 @@ float NCPlusPerformanceSettings::GetCharacterOverlayDistanceSquared()
 	return CharacterOverlayDistanceSquared;
 }
 
+bool NCPlusPerformanceSettings::GetClickFrameAim()
+{
+	if (ClickFrameAim < 0 && GConfig)
+	{
+		bool bEnabled = false;
+		GConfig->GetBool(TEXT("NetcodePlus"), TEXT("bClickFrameAim"), bEnabled, GetModIniPath());
+		ClickFrameAim = bEnabled ? 1 : 0;
+	}
+	return ClickFrameAim == 1;
+}
+
 bool NCPlusPerformanceSettings::GetShowDeathBlood()
 {
 	LoadShowDeathBlood();
@@ -111,6 +123,8 @@ void NCPlusPerformanceSettings::Reload()
 {
 	bCharacterOverlayDistanceLoaded = false;
 	ShowDeathBlood = -1;
+	ClickFrameAim = -1;
+	GetClickFrameAim();
 	LoadCharacterOverlayDistance();
 	LoadShowDeathBlood();
 }

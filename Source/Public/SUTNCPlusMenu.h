@@ -78,6 +78,7 @@ private:
 	bool bShowClutchOverlay = true;
 	bool bExpandedSpectatorSlideout = true;
 	FKey AimTrainerRestartKey = EKeys::R;
+	bool bClickFrameAim = false;
 	bool bAimTrainerRestartKeyEdited = false;
 	bool bAimTrainerRestartKeyRejected = false;
 

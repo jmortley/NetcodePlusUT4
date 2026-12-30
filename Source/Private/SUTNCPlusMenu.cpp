@@ -405,6 +405,35 @@ TSharedRef<SWidget> SUTNCPlusMenu::BuildHomeTab()
 				]
 			]
 
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(24, 4, 24, 2)
+			.HAlign(HAlign_Center)
+			[
+				SNew(SCheckBox)
+				.IsChecked_Lambda([this]() { return bClickFrameAim ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
+				.OnCheckStateChanged_Lambda([this](ECheckBoxState State) { bClickFrameAim = State == ECheckBoxState::Checked; })
+				.ToolTipText(FText::FromString(TEXT("Use the last camera frame for eligible shots, including crouched shots and Shock combos. The Flak ball visual fix is always active.")))
+				[
+					SNew(STextBlock)
+					.Text(FText::FromString(TEXT("Click-frame aim")))
+					.Font(RegularFont(14))
+					.ColorAndOpacity(FLinearColor::White)
+				]
+			]
+
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(24, 0, 24, 8)
+			.HAlign(HAlign_Center)
+			[
+				SNew(STextBlock)
+				.Text(FText::FromString(TEXT("Off keeps original 329 timing. On uses the view you saw when you clicked.")))
+				.Font(RegularFont(10))
+				.ColorAndOpacity(FLinearColor(0.75f, 0.75f, 0.75f, 1.f))
+				.AutoWrapText(true)
+			]
+
 			// Optional announcer packs are soft-discovered. With no optional pak,
 			// Stock UT4 is used and this section does not take up menu space.
 			+ SVerticalBox::Slot()
@@ -1666,6 +1695,7 @@ void SUTNCPlusMenu::LoadSettings()
 {
 	FString ConfigPath = FPaths::GeneratedConfigDir() + TEXT("Mod.ini");
 
+	bClickFrameAim = NCPlusPerformanceSettings::GetClickFrameAim();
 	CharacterOverlayDistance = NCPlusPerformanceSettings::GetCharacterOverlayDistance();
 	CharacterOverlayDistanceOptions.Reset();
 	CharacterOverlayDistanceOptions.Add(MakeShareable(new FString(TEXT("Performance (3000)"))));
@@ -1827,6 +1857,7 @@ void SUTNCPlusMenu::SaveSettings()
 	// [InstagibCTF] so the iCTF damage type (NCPlusUTDmg_Instagib) actually reads them — was wrongly under
 	// [NetcodePlus] with key "AllowGib" (vs the BP's "bAllowGib"), so the menu never drove the damage type.
 	GConfig->SetString(IGCTFSection, TEXT("bAllowGib"), bAllowGib ? TEXT("True") : TEXT("False"), ConfigPath);
+	GConfig->SetBool(NCPSection, TEXT("bClickFrameAim"), bClickFrameAim, ConfigPath);
 	GConfig->SetBool(IGCTFSection, TEXT("bShowDeathBlood"), bShowDeathBlood, ConfigPath);
 	GConfig->SetString(IGCTFSection, TEXT("bShowRagdoll"), bShowRagdoll ? TEXT("True") : TEXT("False"), ConfigPath);
 	// Slider 0 -> retain the positive timer sentinel used by the legacy BP and C++ hide path.
