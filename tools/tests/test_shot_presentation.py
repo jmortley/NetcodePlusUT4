@@ -174,16 +174,56 @@ int main() {
 
 
 class ShotPresentationTests(unittest.TestCase):
+    def test_firing_time_history_offer_checks_both_raw_and_transmitted_angle(self):
+        weapon = (PLUGIN / "Source/Private/UTWeaponFix.cpp").read_text(encoding="utf-8-sig")
+        check = native_function(weapon, "static bool NCFrameAxisFits(")
+        self.run_native(r"""
+#include "../Public/NCFireAnchorPolicy.h"
+#include <cassert>
+struct FRotator {
+    static unsigned short CompressAxisToShort(float a) {
+        return static_cast<unsigned short>(int(std::floor(a * 65536.f / 360.f + .5f)) & 65535);
+    }
+    static float DecompressAxisFromShort(unsigned short a) { return a * 360.f / 65536.f; }
+};
+struct FMath {
+    static float Abs(float a) { return std::fabs(a); }
+    static float FindDeltaAngleDegrees(float a, float b) {
+        const float d = b - a;
+        return d > 180.f ? d - 360.f : d < -180.f ? d + 360.f : d;
+    }
+};
+""" + check + r"""
+int main() {
+    assert(NCFrameAxisFits(0.f, 0.f));
+    assert(NCFrameAxisFits(2.f, 0.f));
+    assert(NCFrameAxisFits(-2.f, 0.f));
+    assert(NCFrameAxisFits(359.f, 0.f));
+    assert(NCFrameAxisFits(-179.5f, 179.5f));
+    // Raw aim outside the limit, rounded aim inside.
+    assert(!NCFrameAxisFits(2.001f, 0.f));
+    // Raw aim inside the limit, rounded aim outside.
+    assert(!NCFrameAxisFits(2.00249f, .0025f));
+    assert(!NCFrameAxisFits(-2.00249f, -.0025f));
+    assert(!NCFrameAxisFits(-175.f, 180.f));
+}
+""")
+
     def test_aim_freshness_and_duplicate_lifecycle(self):
-        compiler, env, msvc = find_compiler()
         src = PLUGIN / "Source/Private"
         shell = (src / "UTPlusProj_FlakShell.cpp").read_text(encoding="utf-8-sig")
         methods = [native_function(shell, "void AUTPlusProj_FlakShell::" + fn + "(")
                    for fn in ("MarkPrediction", "AcknowledgePrediction", "BeginPlay", "RetireDuplicate")]
+        self.run_native("\n".join([ADAPTER, *methods, CASES]))
+
+    @staticmethod
+    def run_native(program):
+        compiler, env, msvc = find_compiler()
+        src = PLUGIN / "Source/Private"
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             cpp = folder / "presentation.cpp"
-            cpp.write_text("\n".join([ADAPTER, *methods, CASES]), encoding="utf-8")
+            cpp.write_text(program, encoding="utf-8")
             exe = folder / ("presentation.exe" if os.name == "nt" else "presentation")
             if msvc:
                 cmd = [compiler, "/nologo", "/EHsc", "/W4", "/WX", "/std:c++14",

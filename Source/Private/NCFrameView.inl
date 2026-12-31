@@ -22,10 +22,10 @@ namespace NCFrameView
 {
 #if UE_SERVER
     static inline void Start() {}
-    static inline bool SubmittedAim(AUTWeaponFix*, AUTCharacter*, FRotator&, bool) { return false; }
+    static inline bool SubmittedAim(AUTWeaponFix*, AUTCharacter*, FRotator&) { return false; }
     static int32 Count() { return 0; }
     static bool Head(AUTCharacter*, FVector&, FVector&) { return false; }
-    static inline bool Ready(AUTWeaponFix*, AUTCharacter*, FRotator&, FVector&) { return false; }
+    static inline bool ReadyGeometry(AUTWeaponFix*, AUTCharacter*, FVector&) { return false; }
     static inline bool Visual(AUTCharacter*, FVector&, float&, float&) { return false; }
     static inline const TCHAR* Reason() { return TEXT("Dedicated"); }
 #else
@@ -280,16 +280,17 @@ namespace NCFrameView
         return true;
     }
 
-    static bool SubmittedAim(AUTWeaponFix* Weapon, AUTCharacter* Shooter, FRotator& OutAim, bool bDirectionOnly)
+    static bool SubmittedAim(AUTWeaponFix* Weapon, AUTCharacter* Shooter, FRotator& OutAim)
     {
         FSnapshot& S = Snapshot();
         if (!S.bHaveAim) return S.Reject(S.Invalid ? S.Invalid : TEXT("NoView"));
-        if (!FreshView(S, Weapon, Shooter, bDirectionOnly)) return false;
+        if (!FreshView(S, Weapon, Shooter, true)) return false;
         OutAim = S.Aim;
         return true;
     }
 
-    static bool Ready(AUTWeaponFix* Weapon, AUTCharacter* Shooter, FRotator& OutAim, FVector& OutEye)
+    // The selected shot direction is independent of eligibility for pose history.
+    static bool ReadyGeometry(AUTWeaponFix* Weapon, AUTCharacter* Shooter, FVector& OutEye)
     {
         FSnapshot& S = Snapshot();
         S.bReady = false;
@@ -316,7 +317,6 @@ namespace NCFrameView
             ++Count;
         }
         if (Count == 0 || Count != S.Bodies.Num()) return S.Reject(TEXT("BodyRoster"));
-        OutAim = S.Aim;
         OutEye = S.Eye;
         S.LastReason = TEXT("Ready");
         S.bReady = true;

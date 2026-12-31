@@ -428,7 +428,7 @@ TSharedRef<SWidget> SUTNCPlusMenu::BuildHomeTab()
 			.HAlign(HAlign_Center)
 			[
 				SNew(STextBlock)
-				.Text(FText::FromString(TEXT("Off keeps original 329 timing. On uses the view you saw when you clicked.")))
+				.Text(FText::FromString(TEXT("Off uses November 329 aim at fire time. On uses the last camera frame.")))
 				.Font(RegularFont(10))
 				.ColorAndOpacity(FLinearColor(0.75f, 0.75f, 0.75f, 1.f))
 				.AutoWrapText(true)

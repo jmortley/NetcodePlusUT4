@@ -1,6 +1,7 @@
 
 #include "UTWeaponFix.h"
 #include "NCFireAnchor.h"
+#include "NCFireAnchorPolicy.h"
 #include "NCPlusPerformanceSettings.h"
 #include "NCPlusVersionGate.h"
 #include "NCFireDiagnostics.h"
@@ -67,6 +68,15 @@ static bool NCProjectileViewWeapon(AUTWeaponFix*);
 #include "NCFrameShot.inl"
 #include "NCFrameHistory.inl"
 #include "NCB6.inl"
+// UTServerMoveSaved sends the reference axes as floats. The shot RPC
+// compresses each axis to a short, which can cross the admission boundary.
+static bool NCFrameAxisFits(float Axis, float Reference)
+{
+    const float Wire = FRotator::DecompressAxisFromShort(FRotator::CompressAxisToShort(Axis));
+    return FMath::Abs(FMath::FindDeltaAngleDegrees(Axis, Reference)) <= NCFireAnchorPolicy::MaxAimDeltaDegrees &&
+        FMath::Abs(FMath::FindDeltaAngleDegrees(Wire, Reference)) <= NCFireAnchorPolicy::MaxAimDeltaDegrees;
+}
+
 static bool NCShouldCapture(AUTWeaponFix* Weapon, AUTCharacter* Shooter)
 {
     return NCFrameShot::Enabled() && IsDrawnViewRifle(Weapon,0) && NCFrameShot::PeerFor(Weapon,Shooter);
@@ -74,7 +84,7 @@ static bool NCShouldCapture(AUTWeaponFix* Weapon, AUTCharacter* Shooter)
 
 
 static TAutoConsoleVariable<int32> NCProjectileFrameAim(TEXT("ncp.ProjectileFrameAim"), 1,
-    TEXT("Use the previous submitted first-person view for ordinary NCP projectile launches."), ECVF_Default);
+    TEXT("Allow F5 click-frame aim to use the previous camera direction for ordinary NCP projectile launches."), ECVF_Default);
 static TAutoConsoleVariable<int32> NCFlakArc(TEXT("ncp.FlakShellArc"), 1,
     TEXT("Use the Flak shell's ballistic path for the initial server catch-up check."), ECVF_Default);
 static TAutoConsoleVariable<int32> NCProjectileTrace(TEXT("ncp.ProjectileFrameDebug"), 0,
@@ -3579,22 +3589,22 @@ void AUTWeaponFix::FireShot()
              (CurrentFireMode < 2 && IsA<AUTPlusFlakCannon>()) ||
              (CurrentFireMode == 1 && (IsA<AUTWeap_Minigun_Plus>() || NCRegularShock(this))));
         const FRotator DispatchAim = ClientRot;
-        // Sample F5 once per input. Legacy 329 already uses the previous
-        // direction for fresh projectiles, with the stricter 25 ms limit.
+        // Off keeps November 329's firing-time rotation. Buffered Shock already
+        // supplied its saved rotation. Read the preference once per shot.
         const bool bClickFrameAim = NCPlusPerformanceSettings::GetClickFrameAim();
-        const bool bProjectileFrame = bLaunch && NCProjectileFrameAim.GetValueOnGameThread() == 1 &&
-            NCFrameView::SubmittedAim(this, UTOwner, ClientRot, bClickFrameAim);
+        const bool bUseProjectileView = bClickFrameAim && bLaunch && NCProjectileFrameAim.GetValueOnGameThread() == 1;
+        const bool bProjectileFrame = bUseProjectileView && NCFrameView::SubmittedAim(this, UTOwner, ClientRot);
         if (bLaunch && NCProjectileTrace.GetValueOnGameThread())
             UE_LOG(LogUTWeaponFix,Log,TEXT("[NCProj] AIM weapon=%s mode=%d event=%d applied=%d dispatch=%.4f,%.4f selected=%.4f,%.4f reason=%s"),
                 *GetName(), CurrentFireMode, NextEventIndex, int(bProjectileFrame),
                 DispatchAim.Pitch, DispatchAim.Yaw, ClientRot.Pitch, ClientRot.Yaw,
-                bProjectileFrame ? TEXT("ok") : NCProjectileFrameAim.GetValueOnGameThread() ? NCFrameView::Reason() : TEXT("off"));
+                bProjectileFrame ? TEXT("ok") : bUseProjectileView ? NCFrameView::Reason() : TEXT("off"));
 
         NCFrameShot::FScope LocalFrame;
         TGuardValue<NCFrameShot::FScope*> FrameScope(NCFrameShot::Trace, &LocalFrame);
         NCFrameShot::FPacket Ordinary;
-        // Only the opt-in path selects the angle independently of the
-        // historical eye/body offer. Legacy keeps dispatch aim for fallback.
+        // Keep the negotiated pose/ordering path available in both modes.
+        // No historical offer may change the direction selected for this input.
         const bool bEligible = !bBufferedShockDispatch && UTOwner && bFPFireFromCenter &&
             NCFrameShot::Enabled() && IsDrawnViewRifle(this, CurrentFireMode) &&
             bTrackHitScanReplication && InstantHitInfo.IsValidIndex(CurrentFireMode) &&
@@ -3604,9 +3614,8 @@ void AUTWeaponFix::FireShot()
         const bool bRiflePeer = bEligible && (!bClickFrameAim || NCFireAnchor::Mode() == 1) &&
             NCFrameShot::PeerFor(this, UTOwner);
         const bool bRifleAim = bClickFrameAim && bRiflePeer &&
-            NCFrameView::SubmittedAim(this, UTOwner, ClientRot, true);
-        Ordinary.Aim = ClientRot;
-        if (bRifleAim || bProjectileFrame)
+            NCFrameView::SubmittedAim(this, UTOwner, ClientRot);
+        if (bEligible || bLaunch)
         {
             // Scope before *both* traces, including a valid zero rotation.
             CachedTransactionalRotation = ClientRot;
@@ -3615,18 +3624,24 @@ void AUTWeaponFix::FireShot()
         if (bEligible)
         {
             NCFrameHistory::Reference Ref;
-            FRotator Aim = FRotator::ZeroRotator;
+            const FRotator& Aim = ClientRot;
             FVector Eye = FVector::ZeroVector;
             const float Stamp = UTOwner->GetCurrentSynchTime(false);
             const float Muzzle = bFPIgnoreInstantHitFireOffset ? 0.f : FireOffset.X;
             const TCHAR* Why = !bRiflePeer ? TEXT("peer") :
                 bClickFrameAim && !bRifleAim ? NCFrameView::Reason() :
                 (Stamp <= 0.f || Stamp == 1.f) ? TEXT("stamp") :
-                !NCFrameView::Ready(this, UTOwner, Aim, Eye) ? NCFrameView::Reason() :
+                !NCFrameView::ReadyGeometry(this, UTOwner, Eye) ? NCFrameView::Reason() :
                 NCFrameHistory::Read(UTOwner, this, Stamp, Ref, Eye, Aim, Muzzle, false);
+            // A fast turn can exceed the previous movement marker's angle limit.
+            // Keep the ordinary claim (including its head offset) instead of
+            // sending an inadmissible offer. Server checks are unchanged.
+            if (!bClickFrameAim && FCString::Strcmp(Why, TEXT("ok")) == 0 &&
+                (!NCFrameAxisFits(Aim.Pitch, Ref.Aim.Pitch) || !NCFrameAxisFits(Aim.Yaw, Ref.Aim.Yaw)))
+                Why = TEXT("aim_delta");
             // A live core still takes the ordinary combo path. Only the historical
             // origin and targets are vetoed, never the selected camera direction.
-            if (FCString::Strcmp(Why,TEXT("ok")) == 0 && NCCoreLane(this,GetFireStartLoc(),Ordinary.Aim.Vector(),Eye,Aim.Vector()))
+            if (FCString::Strcmp(Why,TEXT("ok")) == 0 && NCCoreLane(this,GetFireStartLoc(),Aim.Vector(),Eye,Aim.Vector()))
                 Why = TEXT("core");
             if (FCString::Strcmp(Why,TEXT("ok")) == 0)
             {
@@ -3656,18 +3671,10 @@ void AUTWeaponFix::FireShot()
                 LocalFrame.Mode = CurrentFireMode;
                 LocalFrame.Start = Eye + Aim.Vector()*Muzzle;
                 LocalFrame.bView = true;
-                if (!bClickFrameAim)
-                {
-                    // Original 329 switches direction only for the second trace
-                    // once the historical offer has cleared every local check.
-                    ClientRot = Aim;
-                    CachedTransactionalRotation = ClientRot;
-                    ScopedTransactionalAimWeapons.Add(this);
-                }
             }
             if (NCFrameShot::Debug())
                 UE_LOG(LogUTWeaponFix,Log,TEXT("[NCFrame] CLIENT event=%d applied=%d reason=%s submitted=%d consistent=%d"),
-                    NextEventIndex,int(LocalFrame.bView),Why,int(bRifleAim || LocalFrame.bView),int(bClickFrameAim));
+                    NextEventIndex,int(LocalFrame.bView),Why,int(bRifleAim),int(bClickFrameAim));
         }
 
         // Buffered Shock was scoped separately by its payload callback.
@@ -3844,7 +3851,7 @@ void AUTWeaponFix::FireShot()
 			}
 		}
         const float ClientMoveTime = UTOwner ? UTOwner->GetCurrentSynchTime(false) : -1.f;
-        if (bClickFrameAim && LocalFrame.bView && (LocalFrame.bIncomplete || ClientMoveTime != Ordinary.Stamp))
+        if (LocalFrame.bView && (LocalFrame.bIncomplete || ClientMoveTime != Ordinary.Stamp))
         {
             // No offer will be sent. Use the ordinary origin and claim for
             // the local effect as well as the commit and its retries.
@@ -3914,7 +3921,7 @@ void AUTWeaponFix::FireShot()
             ServerStartFireFixed(CurrentFireMode, NextEventIndex, ClientTimestamp,
                 ClientRot, ClientHitChar, ZOffset, ClientHeadOffset, -ClientMoveTime, ClientFireLoc);
         }
-        const FRotator WireRot = LocalFrame.bView ? Ordinary.Aim : ClientRot;
+        const FRotator WireRot = ClientRot;
         AUTCharacter* WireClaim = LocalFrame.bView ? Ordinary.Claim.Get() : ClientHitChar;
         const FVector WireHead = LocalFrame.bView ? Ordinary.Head : ClientHeadOffset;
         const FVector WireOrigin = LocalFrame.bView ? Ordinary.Origin : ClientFireLoc;
@@ -6307,6 +6314,14 @@ float AUTWeaponFix::GetPredictionTimeWithFudgeMs(float InFudgeMs) const
 
 void AUTWeaponFix::HitScanTrace(const FVector& StartLocation, const FVector& EndTrace, float TraceRadius, FHitResult& Hit, float PredictionTime)
 {
+    if (NCFrameShot::Trace && NCFrameShot::Debug() && IsDrawnViewRifle(this, CurrentFireMode))
+    {
+        // FlashLocation is observed after the shooter may have moved again.
+        const FRotator Ray = (EndTrace - StartLocation).Rotation();
+        UE_LOG(LogUTWeaponFix, Log, TEXT("[NCFrame] RAY weapon=%s server=%d mode=%d view=%d pitch=%.6f yaw=%.6f origin=%.3f,%.3f,%.3f"),
+            *GetName(), int(Role == ROLE_Authority), int(CurrentFireMode), int(NCFrameShot::IsFrameTrace(this)),
+            Ray.Pitch, Ray.Yaw, StartLocation.X, StartLocation.Y, StartLocation.Z);
+    }
     // Override the prediction time parameter with hit validation time
     // This ensures we use split prediction's hit validation time (120ms)
     // instead of visual time (0ms) for server-side hit validation

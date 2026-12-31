@@ -176,7 +176,17 @@ class FireAnchorIntegrationTests(unittest.TestCase):
         self.assertIn('QueueResendStartFireFixed(' + args + wire + ');', calls)
         self.assertEqual(calls.count('QueueResendStartFireFixed('), 1)
         self.assertLess(calls.index(offer), calls.index(wire))
-        self.assertIn('WireRot = LocalFrame.bView ? Ordinary.Aim : ClientRot', calls)
+        # Only an opted-in shot may replace the firing-time rotation. History
+        # supplies geometry independently, even on the ordinary fallback.
+        self.assertIn('bUseProjectileView = bClickFrameAim && bLaunch &&', calls)
+        submitted = 'NCFrameView::SubmittedAim(this, UTOwner, ClientRot)'
+        self.assertIn('bProjectileFrame = bUseProjectileView && ' + submitted, calls)
+        self.assertIn('bRifleAim = bClickFrameAim && bRiflePeer && ' + submitted, calls)
+        self.assertIn('NCFrameView::ReadyGeometry(this, UTOwner, Eye)', calls)
+        self.assertLess(calls.index('CachedTransactionalRotation = ClientRot'),
+                        calls.index('HitScanTrace(Ordinary.Origin'))
+        self.assertIn('const FRotator WireRot = ClientRot;', calls)
+        self.assertNotIn('ClientRot =', calls[calls.index('const FRotator DispatchAim'):])
         self.assertIn('WireClaim = LocalFrame.bView ? Ordinary.Claim.Get() : ClientHitChar', calls)
         self.assertIn('WireHead = LocalFrame.bView ? Ordinary.Head : ClientHeadOffset', calls)
         self.assertIn('WireOrigin = LocalFrame.bView ? Ordinary.Origin : ClientFireLoc', calls)

@@ -21,6 +21,9 @@ namespace NCFireAnchorPolicy
         return Age >= -Rounding && Age <= 2.0 + Rounding;
     }
 
+    // Both the client offer and server admission use this per-axis limit.
+    constexpr float MaxAimDeltaDegrees = 2.f;
+
     struct Input
     {
         bool Match = false;
@@ -49,7 +52,7 @@ namespace NCFireAnchorPolicy
             || I.BaseRewind + Age > I.Cap) return "rewind_budget";
         if (I.OriginXY < 0.f || I.OriginXY > 20.f || std::fabs(I.OriginZ) > 24.f)
             return "origin_delta";
-        if (I.AimDelta < 0.f || I.AimDelta > 2.f) return "aim_delta";
+        if (I.AimDelta < 0.f || I.AimDelta > MaxAimDeltaDegrees) return "aim_delta";
         if (I.Obstructed) return "origin_obstructed";
         return nullptr;
     }

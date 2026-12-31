@@ -186,7 +186,7 @@ What that means for a hub:
 
 > `[NetcodePlus] VersionReportTimeoutSec` (Mod.ini) no longer does anything and can be removed.
 
-### 1.4 The December 2026 build: click-frame firing
+### 1.4 Click-frame firing in the December 23 build (see §1.5 for current defaults)
 
 The build published on December 23, 2026 is still **329** and installs the same way. It changes how
 three weapons fire: the **instagib rifle**, the **sniper rifle** and **Shock primary**.
@@ -214,10 +214,11 @@ three weapons fire: the **instagib rifle**, the **sniper rifle** and **Shock pri
 
 ### 1.5 Aim consistency and Flak secondary in 329-rc
 
-**F5 → Home → Click-frame aim** is off by default. With the box unchecked, aim timing matches
-the previous 329 build (`fe6ac77`). It already uses the preceding camera frame for eligible rifle
-shots and fresh projectiles. Fallbacks such as crouched rifle shots and beams near a live Shock
-core use the direction at fire time.
+**F5 → Home → Click-frame aim** is off by default. With the box unchecked, rifles and ordinary
+projectiles use the direction the player is looking when the weapon fires, as in November 329
+(`d9a5f50`). Buffered Shock shots still use their saved rotation. Eligible rifle shots can still
+use a validated earlier eye position and target poses without changing the aim direction. A turn
+beyond the movement marker's 2° limit on either axis keeps the ordinary trace and head offset.
 
 Check the box and press Save to use the same camera direction for eligible shots, local effects,
 fallbacks and retries. A camera cut, weapon or stance change, teleport, missing frame or view older
@@ -638,9 +639,9 @@ cvars.** Most are live‑toggleable; none are cheat‑gated.
 | `ncp.RenderCreditSlack` | `0` | Extra radius (uu) around the render-authoritative capsule. Keep at `0` unless evidence shows the server-side render estimate needs spatial tolerance. |
 | `ncp.SlideGraceMs` | `250` | **New in 328.** Window after a floor slide starts during which validation accepts the standing capsule. A slide shrinks the server capsule instantly, but the shooter still sees a standing body for one replication interp plus the anim blend — without this, shots through the visible torso were server-side air. `0` = off (pre-328 behaviour). |
 | `ncp.HitscanSlideSearchExtraMs` | `15` | **Hotfix 10.** One additional claimed-target time-search rung (ms, clamped 0–15) beyond the standard ±45, granted **only** when server-recorded posture history proves the target was mid-slide at that exact epoch. The extra rung uses the physical slide capsule with **zero** search padding, requires ACK-derived timing and continuous non-teleport history, and never exceeds the tolerance the server already grants a fire RPC. `0` = standard search only. Hitscan validation now also reconstructs slide/stand posture from history at every rung — a target standing at the shot's epoch is validated standing even if they're sliding now, and vice versa. |
-| `ncp.FrameShot` | `1` | Grants click-frame firing per weapon for the instagib rifle, sniper rifle and Shock primary. Requires `ncp.FireAnchorMode=1`. With the F5 option enabled, the client selects the angle once. Server validation separately determines whether the shot can use the previous eye position and target poses. Only the opt-in path keeps that angle on fallback. Set to 0 to stop new grants. |
-| `ncp.FrameShock` | `1` | Extends click-frame firing to regular Shock primary. A nearby core keeps the normal combo trace and uses the selected camera angle when the F5 option is enabled. Buffered clicks keep their saved rotation. Set to 0 for a Shock-only rollback. |
-| `ncp.ProjectileFrameAim` | `1` | Client setting. Uses the preceding first-person camera direction for both Flak modes, Shock cores, primary rockets and minigun secondary. The F5 option extends the direction limit from 25 ms to 100 ms. Set this switch to 0 to use the direction at firing time. |
+| `ncp.FrameShot` | `1` | Grants frame history per weapon for instagib, sniper and Shock primary. Requires `ncp.FireAnchorMode=1`. Both F5 settings keep the selected angle on fallback. Server checks govern the use of earlier eye positions and target poses. Set to 0 to stop new grants. |
+| `ncp.FrameShock` | `1` | Extends frame history to regular Shock primary. A nearby core keeps the normal combo trace with the selected angle. Buffered clicks keep their saved rotation. Set to 0 for a Shock-only rollback. |
+| `ncp.ProjectileFrameAim` | `1` | Client setting. With F5 click-frame aim enabled, allows the preceding first-person camera direction for both Flak modes, Shock cores, primary rockets and minigun secondary up to 100 ms. Unchecking F5 or setting this switch to 0 uses the direction at firing time. |
 | `ncp.OrderPolicy` | `5` | **December 2026.** Server order check for instagib rifle and sniper shots, and for Shock primary shots that used the click frame. Before a hit is awarded the server re-checks it at the shooter's full round-trip time against solid world and nearer players, using each player's recorded movement and slide posture, and for a claimed body shot it requires the body to be within 25 uu of the ray. A hit that fails is refused. For the sniper, a sliding player's head nearer along the ray takes or blocks the shot. `0` = no player-order check. `2`, `3` and `4` are intermediate modes kept for testing. |
 | `ncp.LiftRewind` | `1` | Server. Retry a rejected hitscan claim once for a rider on a rising vertical lift, a missing newer move on the deck, or the start of an upward lift jump. Uses measured server positions, including strafing. Requires a direct capsule hit above the deck at shot time and clear sight past other cover and players. Set 0 to disable this retry. The separate fix for missing movement samples stays active. |
 | `ncp.LiftSync` | `1` | Client. Requires the updated player plugin. On a ridden vertical Generic Lift, retry a missed stop after the path clears. A stationary remote player on a separate static ledge can overhang the edge without pinning the deck. Set 0 on the client to disable. Server rewind and damage rules stay unchanged. |

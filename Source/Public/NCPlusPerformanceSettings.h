@@ -22,7 +22,7 @@ namespace NCPlusPerformanceSettings
 	 *  [InstagibCTF] bShowDeathBlood in Mod.ini; defaults to true. */
 	NETCODEPLUS_API bool GetShowDeathBlood();
 
-	/** F5 opt-in to consistent click-frame direction. False preserves original 329 timing. */
+	/** Off uses November 329 firing-time aim. Both settings retain target validation. */
 	NETCODEPLUS_API bool GetClickFrameAim();
 
 	/**
